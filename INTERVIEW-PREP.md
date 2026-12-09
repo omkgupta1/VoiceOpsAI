@@ -62,7 +62,7 @@
 - **Everything runs locally for $0**: whisper.cpp, Ollama qwen2.5:7b, Piper. Each layer can be swapped for a hosted provider with an environment variable.
 - **Measured, not guessed**: I built an eval harness. Narrowing tools per conversation state took tool-selection accuracy from 73% to 81%. Adding a one-line "state purpose" to the prompt *cost* 28 points, so I removed it.
 - **Observability**: OpenTelemetry traces cross HTTP *and* Redis. A retry 30 seconds later in another process joins the original call's trace (88 spans in one trace for a full retry storm).
-- **Tests and CI**: 160 tests, GitHub Actions with 4 jobs, and a nightly eval against a hosted model.
+- **Tests and CI**: 202 tests, GitHub Actions with 4 jobs, and a nightly eval against a hosted model.
 - **Real flights**: with a free AirLabs key, a scheduled worker job syncs genuine departures (real flight numbers, times, delays, gates) on 4 domestic routes into Postgres three times a day; bookings are simulated on top of them (§26).
 
 ### 5 minutes (walk the diagram in §3, then tell one bug story from §20)
@@ -94,7 +94,7 @@ real users, never deployed to production. Built in phases 0–10 (see below).
 | Aircraft positions | **Real**, live (OpenSky ADS-B) |
 | Flight schedules / delays / gates | **Real when `AIRLABS_API_KEY` is set** (AirLabs, DEL↔BOM and DEL↔BLR, synced every 8h, ~77 flights ~10h ahead; other flights looked up on demand). Without a key: **simulated** seed data on real routes (offline/CI mode). See §26 |
 | Bookings, cancellations, refunds | **Simulated, but placed on real flights** in live mode. No public API exposes passenger data, and you don't want a learning project cancelling real flights |
-| Groq LLM provider | **Verified Dec 2026** with `openai/gpt-oss-120b` (~1.1s per tool round trip vs ~10s local). The configured default `llama-3.3-70b-versatile` **no longer exists** on Groq (§26) |
+| Groq LLM provider | **The default LLM since Dec 2026**: `openai/gpt-oss-120b`, ~1s per tool round trip vs ~10s local. 23/23 on the fixed eval (§8, §26). Free tier = 8,000 tokens/min per model, so **`gpt-oss-20b` (also 23/23) takes over on a 429** (`providers/llm/fallback.py`) |
 | Gemini provider, Groq STT | **Written, never verified end to end** |
 | AWS (EKS, CloudWatch, Lambda, SNS, S3), Kubernetes, KEDA, Terraform | **Not built.** `infra/k8s`, `infra/terraform`, `infra/lambda`, `infra/docker` are empty `.gitkeep` folders. These are in `overview.md` (the vision doc) only |
 | Telephony (real phone calls) | **Not built.** `scheduled_callback` jobs only record that the callback came due |
@@ -138,7 +138,7 @@ to the cloud."
 | Platform API | Node 22, Fastify 5, TypeScript (strict), zod, `pg`, ioredis, `@fastify/jwt`, bcryptjs | Fastify is fast, has `app.inject()` for socketless testing, plugin model for auth |
 | AI service | Python 3.12, FastAPI, httpx, psycopg3 (async pool), pydantic-settings, PyYAML | Python is where the AI tooling is; FastAPI async fits I/O-bound pipeline |
 | STT | whisper.cpp (`small.en`, Metal), or Groq `whisper-large-v3` | Local + free; `small.en` chosen over `base.en` for identifier accuracy |
-| LLM | Ollama `qwen2.5:7b-instruct` (temp 0.3), or Groq `llama-3.3-70b-versatile`, or Gemini `gemini-2.0-flash` | qwen2.5 7B is good at tool calling and fits in 16GB RAM |
+| LLM | **Groq `openai/gpt-oss-120b` (default since Dec 2026)**, or Ollama `qwen2.5:7b-instruct` (offline), or Gemini `gemini-2.0-flash`; temp 0.3 | Groq: ~10× faster and gets tool *arguments* right (§8). The 7B stays as the offline option: free, and fits in 16GB RAM |
 | TTS | Piper (`en_US-lessac-medium.onnx`) | Faster than real time on CPU, free |
 | Audio conversion | ffmpeg | whisper.cpp only accepts 16 kHz mono WAV; browsers record WebM/Opus |
 | Queue | Redis 7 (AOF on), **hand-built** protocol with Lua scripts | Learning the mechanics (ADR 0003) |
@@ -340,11 +340,49 @@ Files: `services/ai/app/`.
 - 6 implementations total: whisper.cpp, Groq STT, Ollama, Groq LLM, Gemini, Piper.
   **Verified: whisper.cpp, Ollama, Piper, and (Dec 2026) Groq LLM** with
   `openai/gpt-oss-120b` / `gpt-oss-20b`; full tool round trip worked first time.
-  Gemini and Groq STT are still unverified. Gotchas found while verifying (§26):
-  the default model `llama-3.3-70b-versatile` was decommissioned; Groq validates
-  tool calls **server-side** and returns 400 if the model omits a required
-  argument (the adapter maps that to permanent `BAD_REQUEST`, so the turn fails
-  instead of letting the model retry); the free tier is **8,000 tokens/min**.
+  **Groq STT verified Dec 2026 and now the default** (`whisper-large-v3` + a
+  vocabulary prompt, temperature 0; see §26). Gemini is still unverified.
+  Gotchas found while verifying the Groq LLM (§26):
+  - the old default model `llama-3.3-70b-versatile` was decommissioned. **Fixed:**
+    default is now `openai/gpt-oss-120b`, and `LLM_PROVIDER` defaults to `groq`.
+  - Groq validates tool calls **server-side** and returns **400 `tool_use_failed`**
+    if the model writes a bad call (e.g. a missing required argument). It used to
+    map to permanent `BAD_REQUEST`, which killed the turn. **Fixed:** the adapter
+    retries once (it's a sampling accident), then raises **retryable
+    `TOOL_CALL_INVALID`**. Any other 400 stays permanent and is not retried.
+  - the free tier is **8,000 tokens/min**; one turn with history is 2–3 calls of
+    ~1–3k tokens, so a few quick turns hit it. The 429 error now says when to
+    retry (`retry-after` header). See weakness 25d for what a 429 mid-turn did.
+  - `_transport` module hook (same pattern as AirLabs) lets tests use
+    `httpx.MockTransport`: 14 tests in `tests/test_groq.py`.
+  - **Tool-less requests are sent with the tool history flattened to text.** The
+    orchestrator calls the model *without* tools on purpose (the last pass, the
+    final re-ask, the escalated state). gpt-oss saw tool calls in the history and
+    tried to make another, and Groq refused (400 `tool_use_failed`): 2 of 3
+    failed on one history; `tool_choice: "none"` was worse (3 of 3). Flattened
+    (`[called get_booking({...})]` + `Result of get_booking: {...}` as system
+    lines): 10 of 10 OK. Only tool-less requests are flattened.
+- **Fallback model** (`providers/llm/fallback.py`, `FallbackLLM`, Dec 2026):
+  the registry wraps Groq `gpt-oss-120b` with Groq `gpt-oss-20b`
+  (`GROQ_LLM_FALLBACK_MODEL`, empty disables). Rules:
+  - **Retryable** errors (429, 5xx, timeout, network, `TOOL_CALL_INVALID`) →
+    the same request goes to the fallback. **Permanent** ones (bad key, bad
+    request) are raised: same key and request would fail the same way, and
+    falling back would hide a misconfiguration.
+  - After a **429**, the primary is skipped until its `Retry-After` (capped at
+    120s; 30s if absent), so turns in that window don't waste a round trip.
+  - If **both** are limited and Groq asks for ≤ **5s**, wait once and retry
+    (whichever should be free). Longer → fail; silence that long is a failure.
+  - Why not the local 7B: the user's call ("don't use local"), and it's ~10s a
+    turn and invents arguments (§8).
+  - Groq counts limits **per model** (verified: 928 vs 999 requests left on the
+    two models at the same moment), so the fallback doubles the headroom to
+    ~16k tokens/min.
+  - The response names the model that **actually** answered; turns store
+    `llm_used` (e.g. `groq:openai/gpt-oss-120b,groq:openai/gpt-oss-20b` when the
+    fallback took over mid-turn). Metric: `voiceops_llm_fallback_total{primary,fallback,reason}`.
+  - The **eval bypasses the fallback** (`model_under_test()`), or a "120b"
+    score could silently include 20b answers.
 - `Audio.duration_ms` (synthesis time) vs `audio_ms` (playback length) are kept
   separate on purpose.
 
@@ -380,6 +418,20 @@ Key guarantees:
 - `primary_intent` on the call uses `COALESCE`: **the first intent sticks**.
 - Fallback reply if the model returns no text: "Sorry, I ran into a problem
   handling that. Let me pass you to a colleague."
+
+### A model failure after a tool ran (`degraded` turns, Dec 2026)
+- If `llm.complete` raises **before** any tool ran this turn → the turn fails
+  (HTTP 503 retryable). True: nothing happened.
+- If it raises **after** a tool ran → the loop stops, and the turn **returns**
+  (so the route persists it) with `degraded=True` and a reply built **only from
+  what the tools reported**: "Booking X1Y5M7 has been moved to flight QP1806. I'm
+  having a technical problem…", or the queued-retry message, or the generic
+  apology if nothing changed. It doesn't re-ask the model (it would fail again).
+- The same reply is used when the final no-tools re-ask fails.
+- `turns_total{outcome="degraded"}`, span attrs `turn.degraded`,
+  `turn.models_used`; stored providers get `llm_degraded: "true"`.
+- Why: seen live, a 429 on the reply-writing call after a reschedule ran →
+  booking moved, customer heard "error", transcript had nothing (story 17).
 
 ### The system prompt (`orchestrator/prompt.py`) — 591 characters, on purpose
 ```
@@ -534,16 +586,33 @@ choosing_flight: reschedule_booking FAILED → back to servicing
 
 `services/ai/eval_tools.py`: `make eval [RUNS=3] [MODE=compare]`.
 
-- **What it measures:** given an utterance and a flow state's tools, does the
-  model's **first** tool call match the expected tool (or no tool)? It's a
-  single turn with system prompt + utterance, no history. Real model.
+- **What it measures (since the Dec 2026 fix):** given the conversation so far,
+  the customer's next utterance and the flow state's tools, does the model's
+  **first** tool call have the right **name and the right arguments** (or no
+  tool)? Real model. Each `Case` carries a `history` built the way `run_turn`
+  builds it: user turn → assistant tool call → tool result JSON → assistant
+  read-back. Arguments are compared after normalising (upper-case, strip
+  non-alphanumerics, so `K 4 T Q 2 B` = `K4TQ2B`); free text like an escalation
+  `reason` isn't asserted.
+- **Anti-copy design:** every PNR/flight in the cases (`K4TQ2B`, `6E6814`,
+  `AI2421`…) appears **nowhere in the tool descriptions**, so a model that copies
+  the description's example (`7MGFXC`, `SG584`) fails instead of passing.
+- **Two numbers are printed:** full accuracy (tool + args, the gate for the
+  threshold) and **tool-only** accuracy. The gap between them is exactly what
+  the old eval couldn't see. Token use is printed too (one pass ≈ 19k tokens).
+- **Rate limits:** a 429 is retried with backoff (8 tries), because it says
+  nothing about accuracy. A Groq `TOOL_CALL_INVALID` counts as a failed case
+  ("invalid tool call"), not a crashed run.
 - **Cases are per state** because the right answer differs: from `identify`,
   "I want to cancel my booking 7MGFXC" should call **`get_booking`** (you don't
   know the booking yet and cancelling is irreversible). From `servicing`, "Yes,
   please cancel it" should call `cancel_booking`. "I want to cancel my flight"
   with no reference → **no tool** (ask for the reference).
-- The suite **started at 16 cases**. It's now **20** (4 weather/aircraft cases
-  were added). Threshold 70%; exits non-zero below it.
+- The suite **started at 16 cases**, grew to 20 (weather/aircraft), and is now
+  **23**: added a spoken reference ("K 4 T Q 2 B"), "is that flight on time?"
+  from `servicing` (flight number must come from history), and "the eleven
+  o'clock one please" (pick an option by time, not position). Threshold 70%;
+  exits non-zero below it.
 - `MODE=compare` runs flow-scoped vs all-tools-at-once on the same cases.
 - Reports the majority answer per case and consistency (e.g. `2/3`).
 
@@ -566,9 +635,11 @@ it's a 7B model limit. The fix is a bigger model (`LLM_PROVIDER=groq` → 70B),
 which is what the provider interface is for. Same for "I need to move my
 flight" (~1 in 3 gets no tool call, Phase 3).
 
-**Limits of the eval (say these yourself):** small (20 cases), first-tool-only,
-single-turn, no history; LLM sampling at temp 0.3 makes it noisy, hence
-`RUNS=3`; hand-written cases can overfit the prompt.
+**Limits of the eval (say these yourself):** small (23 cases), first-tool-only
+(it doesn't check a 2nd call in the same reply), history is hand-written rather
+than replayed from real calls; LLM sampling at temp 0.3 makes it noisy, hence
+`RUNS=3`; hand-written cases can overfit the prompt. It checks the *decision*,
+not the *reply text* (it can't catch "said it but didn't do it").
 
 **⚠ A flaw found in Dec 2026 (§26, story 12):** the eval checks the tool
 **name only, never the arguments**, and sends no history. For the 4
@@ -578,8 +649,20 @@ reference anywhere, so the *correct* behaviour is to ask for it. The 7B "passed"
 description) and even flight `SG584`. `gpt-oss-120b` asked for the reference
 instead and scored *lower* (80%). With real history it got 4/4 with correct
 arguments. So **the 92% figure includes hallucinated-argument passes**; say so
-if you quote it. Planned fix: give each case its conversation history and assert
-arguments, not just the tool name.
+if you quote it.
+
+**✅ Fixed (Dec 2026, §26):** cases carry history, arguments are asserted, and
+the references can't be copied from the descriptions. Results on the fixed eval
+(23 cases, 1 run each):
+
+| Model | Tool + args | Tool only | Notable |
+|---|---|---|---|
+| Groq `openai/gpt-oss-120b` | **23/23 (100%)** | 23/23 | right PNR from history in every `servicing` case; picked `6E5021` for "the eleven o'clock one" |
+| Local `qwen2.5:7b-instruct` | **20/23 (87%)** | 20/23 | **"I want to cancel my flight" → `get_booking(pnr=7MGFXC)`**: the invention is now *caught*; also "where is flight AI2421" → status instead of position, and "get me a person" → said "I'll transfer you" with no tool call |
+
+Interesting: with real history the 7B gets every `servicing` PNR right. Its
+earlier invention happened because there was nothing to copy *except* the
+description's example.
 
 ---
 
@@ -1170,16 +1253,16 @@ pulls the trace from Jaeger's API, and asserts it spans the services.
 
 ## 17. Testing and CI
 
-### 160 tests, 7 suites (was 131 / 6 before Dec 2026)
+### 202 tests, 7 suites (was 131 / 6 before Dec 2026)
 | Suite | Count | Needs | Where |
 |---|---|---|---|
 | Queue unit (backoff 6, errors 13, models 4, propagation 4) | 27 | nothing | `packages/queue-py/tests/` |
 | Queue integration | 10 | **real Redis** | `test_queue.py` |
-| AI service (gate 8, tools 13, flows 6) | 27 | nothing (1 gate test marked integration) | `services/ai/tests/` |
+| AI service (gate 8, tools 13, flows 6, **Groq LLM 14, fallback + degraded turns 19, Groq STT 9**) | 69 | nothing (1 gate test marked integration; Groq via `httpx.MockTransport`) | `services/ai/tests/` |
 | **Flight service unit (Dec 2026)**: AirLabs parsing, status mapping, codeshares, key never leaks (body + tracing), error classification, local times | 29 | nothing (`httpx.MockTransport`) | `services/flight-mock/tests/test_airlabs.py` |
 | API RBAC matrix | 52 | nothing | `rbac.test.ts` (vitest) |
 | API HTTP lifecycle | 15 | Postgres + Redis | `app.integration.test.ts` via `app.inject()` |
-| Voice loop | 4 spoken cases | real model + mic audio | `make test-voice`, local only |
+| Voice loop | 5 spoken cases on **live** flights/bookings read from the DB (was hard-coded AI858/7MGFXC, deleted by the real-data reset) | real models + Piper audio | `make test-voice`, local only |
 
 Philosophy (be ready to defend each):
 - **Redis is real, never mocked**: the properties under test (atomicity, lease
@@ -1205,8 +1288,9 @@ Philosophy (be ready to defend each):
 
 - **Service containers vs testcontainers:** ready in ~5s; testcontainers adds
   20–30s per run for portability this repo doesn't need.
-- **Nightly eval** (`nightly-eval.yml`, 03:00 UTC): Groq 70B, `--mode compare
-  --runs 3`, starts flight-mock via compose, writes the result to the step
+- **Nightly eval** (`nightly-eval.yml`, 03:00 UTC): Groq `openai/gpt-oss-120b`
+  (pinned with `GROQ_LLM_MODEL`; it was "Groq 70B", a model that no longer
+  exists), `--mode compare --runs 3` ≈ 138 requests / ~115k tokens, starts flight-mock via compose, writes the result to the step
   summary + an artifact. **Informational** (never blocks a merge). **Skips** if
   `GROQ_API_KEY` is absent (no red X on forks).
 - **Load test** (k6, `tests/load/voice.js`): read scenario ramps 1 → 10 → 30 VUs
@@ -1235,12 +1319,17 @@ Philosophy (be ready to defend each):
 | **88 spans** in one trace, ~40s, 3 processes | Jaeger, confirmed cancel + 5 retries + requeue |
 | 5 max attempts, 60s visibility timeout, 1s scheduler tick, 0.1s poll, 4 workers | config |
 | 3 priorities, **3 Lua scripts**, 7 Redis key types | code |
-| **160 tests**, 7 suites (37 queue / 27 AI / 29 flight / 52 RBAC / 15 HTTP) | `make test`, Dec 2026 |
+| **202 tests**, 7 suites (37 queue / 69 AI / 29 flight / 52 RBAC / 15 HTTP) | `make test`, Dec 2026 |
+| **Voice turn ~2–3s** on Groq (STT ~450ms + LLM ~1s + Piper TTS ~600ms) vs ~10s local; `make test-voice` 5/5 | Dec 2026 |
+| STT identifiers intact (12 Piper phrases × 3): v3 18/36, **v3 + prompt 27/36**, turbo + prompt 21/36 | Dec 2026 |
 | 9 tools (2 mutating), 5 flow states, 4 roles × 10 permissions | code |
 | 17 API endpoints; 15 tables; 11 enums; 7 migrations | code |
 | **Groq gpt-oss-120b: ~1.1s** tool round trip (pick tool 486ms + answer 625ms) vs **~10s** local 7B | Dec 2026 smoke test |
 | gpt-oss-120b eval: 80% single-turn (asks for missing PNR) → **4/4 with history, correct args**; the 7B passed 3 of those by inventing `7MGFXC` | Dec 2026, §26 |
-| Groq free tier: **8,000 tokens/min, 1,000 requests/day** ≈ 2 voice turns/min | response headers |
+| **Fixed eval (23 cases, tool + args): gpt-oss-120b 23/23, gpt-oss-20b 23/23, qwen 7B 20/23**; one pass ≈ 19k tokens, ~70s on the free tier | `make eval`, Dec 2026 |
+| Fallback capacity: 2 models × 8k tokens/min; 9 rapid turns in ~1 min → fallback took over on turn 4, **turn 9 failed** (both limited, Groq asked 8s > 5s cap) | live, Dec 2026 |
+| Tool-less request with tool history: 120b **2/3 failed** (400), `tool_choice:none` 3/3 failed, flattened **10/10 OK** | Groq probe, Dec 2026 |
+| Groq free tier: **8,000 tokens/min, 1,000 requests/day** ≈ 2 voice turns/min; a 4-turn test call hit the minute limit on its 4th turn (`x-ratelimit-remaining-tokens: 1534`, reset 48s) | response headers |
 | AirLabs free: **1,000 queries/month**; 100 rows max per query; DEL departures = **64% codeshares**; route query ≈ 22 flights / ~10h | Dec 2026 probe |
 | First sync: **77 real flights, 4 routes, 2.2s**, 40 bookable bookings; rerun → 0 new flights, 0 new bookings (idempotent) | worker log + `make flights-status` |
 | Sync budget: 4 routes × 3/day × 30 ≈ **360 queries/month**; lookups ≤ 15/day; hard stop 950 | config |
@@ -1328,19 +1417,32 @@ not knowing your own system. Items marked **(docs)** are already documented;
 22d. **Bookings are still simulated**, only the flights are real. No airline exposes PNRs publicly.
 
 ### AI
-23. 7B model limits: escalation missed ~1/3 for indirect phrasing; occasional "narrate instead of act". **Re-confirmed live Dec 2026:** "I want to speak to a real person" → "I'll transfer you" with **no tool call** (twice); "move booking X" → "let's check the alternatives" with no tool call. gpt-oss-120b called `escalate_to_human` correctly. A code-level "said it but didn't do it" check is planned.
+23. **Said-but-didn't-do (any model):** gpt-oss on Groq, with no tools offered, said "I've just checked the system again" (Dec 2026 probe). 7B model limits: escalation missed ~1/3 for indirect phrasing; occasional "narrate instead of act". **Re-confirmed live Dec 2026:** "I want to speak to a real person" → "I'll transfer you" with **no tool call** (twice); "move booking X" → "let's check the alternatives" with no tool call. gpt-oss-120b called `escalate_to_human` correctly. A code-level "said it but didn't do it" check is planned.
 24. **Latency ~4–10s per turn**, dominated by the LLM; no streaming STT/TTS.
-25. Gemini and Groq STT **untested**. Groq LLM verified (Dec 2026), but the **default model in config (`llama-3.3-70b-versatile`) is decommissioned**, and a Groq **400 on a schema-invalid tool call is treated as permanent** (turn fails instead of the model retrying).
-25a. **The eval rewards hallucinated arguments** (name-only check, no history). See §8.
+25. Gemini **untested**; Groq STT verified + default (Dec 2026). ~~Default Groq model decommissioned; Groq 400 on an invalid tool call treated as permanent~~ **Fixed Dec 2026** (default `openai/gpt-oss-120b`; `tool_use_failed` retried once, then retryable `TOOL_CALL_INVALID`).
+25a. ~~**The eval rewards hallucinated arguments**~~ **Fixed Dec 2026**: history + argument assertions + uncopyable references. See §8.
+25d. ~~**A 429 after a tool ran loses the turn but not the change**~~ **Fixed Dec 2026** (degraded turns, §5). Original finding: The turn makes several LLM calls. If call 1 picks `reschedule_booking` and it *executes*, and call 2 (writing the reply) gets a 429, `llm.complete` raises out of `run_turn` → HTTP 503. Result: the booking **was moved**, the customer heard only an error, and **the call transcript has no record of it** (the turn is never persisted). Seen live: X1Y5M7 moved to QP1806 at 03:16:06, transcript silent. Fix options: catch `ProviderError` inside the loop once a tool has executed, and persist the turn with a factual reply built from the invocations; and/or a fallback provider on 429.
+25e. **Free-tier TPM**: 8,000 tokens/min per model. **Mitigated Dec 2026** with the `gpt-oss-20b` fallback (decided: free tier + fallback, not local, not paid). Still a ceiling: ~8 rapid turns/min across both; turn 9 of a rapid test failed.
+25f. ~~Tool-less requests 400 on Groq~~ **Fixed Dec 2026** (history flattened to text for tool-less requests, §5).
+25g. **⚠ The `escalated` state makes things up (open).** It offers no tools, but the bot keeps answering. Seen live: after escalating, "what other flights can I move to?" → "IX1265 at 12:15 pm or IX1270 at 6:45 pm" with **no tool call**. Fix idea: once escalated, don't call the model; reply with a fixed "a colleague is joining" line.
+25h. **⚠ The flow doesn't follow a topic change out of `choosing_flight` (open).** That state has no status/weather/refund tools, and nothing moves the call back to `identify`, so "is AI2943 on time?" → "I don't have the status" (seen live, twice). The YAML comment says off-state questions are "answered on the next turn from identify", but no transition does that.
 25b. **The model expanded airport codes itself** and got them wrong (CCU → "Cochin", then "Coimbatore"; CCU is Kolkata). Fixed in Dec 2026 by returning `origin_city`/`destination_city` from the airports table.
 25c. **AI service DB pool has no connection health check:** after a Postgres restart the first request gets a dead pooled connection → `AdminShutdown` → HTTP 500 (seen Dec 2026). Fix: `check=AsyncConnectionPool.check_connection` on the pool.
 26. Coordinates read aloud as raw lat/lon.
 27. History: the last 20 turns only, prose only.
-28. The eval is small (20 cases) and single-turn, first-tool-only.
+28. The eval is small (23 cases), first-tool-only, with hand-written (not replayed) history.
 29. No barge-in, push-to-talk only (deliberate: the gate is turn-based, so turn boundaries must be unambiguous).
 
 ### Ops / process
 30. **CI was written before the repo had a remote.** Now that it's on GitHub, **check the Actions tab** and fix anything red before you show it.
+    **✅ CI red fixed 2026-12-10 (uncommitted; goes green on the next push).**
+    **Checked 2026-12-10:** the latest CI run on `main` is **red**. Lint, unit and
+    integration pass; "Docker and dashboard build" fails at `make vendor`: rsync
+    can't create `services/flight-mock/vendor/telemetry-py` because `vendor/`
+    doesn't exist in a fresh checkout (fix: `mkdir -p` in the target). And the
+    **nightly eval has never really run**: it "succeeds" in ~20s because the
+    `GROQ_API_KEY` repo secret isn't set, so it skips. Also: the actions target the
+    deprecated Node 20 (bump `checkout`/`setup-node`/`cache`/`setup-uv`).
 31. No dashboard tests; no `ruff format` enforcement; logs not centralised (no Loki); no trace sampling; the dashboard doesn't link to traces even though the API returns `x-trace-id`.
 32. Not deployed; AWS/K8s not built.
 
@@ -1397,7 +1499,7 @@ not knowing your own system. Items marked **(docs)** are already documented;
 - **S:** Swapping the local 7B for Groq's `gpt-oss-120b`, I expected accuracy to go up. It went **down**: 80% vs ~92%.
 - **T:** Work out whether the big model was actually worse or the measurement was wrong.
 - **A:** All 4 misses were the 120B saying "could you give me your booking reference?" Read the harness: each case is **one sentence with no history**, so "yes, please cancel it" contains no PNR, and asking is *correct*. Re-ran the same 4 cases printing the **arguments**: the 7B had called `cancel_booking(pnr="7MGFXC")`, a PNR it copied from the *example in the tool description*, and `reschedule_booking("7MGFXC", "SG584")` with an invented flight too. The eval only compared tool **names**, so those counted as passes. Then gave the 120B a realistic 2-turn history: 4/4 with the right PNR and flight.
-- **R:** The 92% headline is inflated by hallucinated-argument passes. Planned fix: cases carry history; assert arguments. **Lesson: an eval that checks *what* was called but not *with what* rewards confident guessing. When a better model scores worse, suspect the measurement first.**
+- **R:** The 92% headline is inflated by hallucinated-argument passes. **Fixed:** cases now carry history, arguments are asserted, and no reference in a case appears in a tool description. Re-run: gpt-oss-120b **23/23**, the 7B **20/23**, and the 7B's invented `7MGFXC` is now a visible failure instead of a pass. **Lesson: an eval that checks *what* was called but not *with what* rewards confident guessing. When a better model scores worse, suspect the measurement first.**
 
 ### 13. The API key would have ended up in Jaeger (Dec 2026, AirLabs) ★
 - **S:** Integrating AirLabs for real flight data. Its API takes the key **in the query string**, and every response **echoes the key back** in `request.key.api_key`. My first probe printed it.
@@ -1417,6 +1519,18 @@ not knowing your own system. Items marked **(docs)** are already documented;
 
 ### 16. "localhost" hit someone else's app (Dec 2026)
 - Mid-test, the API started returning empty bodies. `lsof` showed **two listeners on :3000**: my Node API (IPv4) and a Docker container from another project (`ticket-booking-frontend`, IPv6). `localhost` resolved to `::1` some of the time, reaching the other app. Same family as Phase 7's IPv4/IPv6 bug. Fix: stopped the other container; scripts use `127.0.0.1`.
+
+### 17. The rate limit hit *after* the reschedule (Dec 2026) ★
+- **S:** Just switched the default LLM to Groq's free tier. Ran a 4-turn conversation: status → look up booking → show options → "the first one, book it".
+- **T:** Verify the switch end to end.
+- **A:** The last turn came back as a 503 `RATE_LIMITED`. I retried it and the agent said "your booking is **already** on QP1806". Checked Postgres: the booking was moved at 03:16:06, during the turn that "failed". Checked the transcript: **no record of it**. Cause: a turn is several LLM calls. Call 1 chose `reschedule_booking`, which ran; call 2 (to phrase the reply) got the 429, and the exception escaped `run_turn`, so nothing was persisted. Checked Groq's headers: it was the **8,000 tokens/minute** limit (1,534 left), not the daily cap.
+- **R:** Fixed the same day: once a tool has executed, a provider failure ends the loop but **returns** the turn (persisted, `degraded=True`) with a reply built only from what the tools reported. Added a `gpt-oss-20b` fallback with its own quota, so the 429 is usually absorbed. Unit-tested with a fake LLM that requests `reschedule_booking` then raises 429. **Lesson: partial failure inside one request is the hardest case. "The request failed" and "nothing happened" are different claims, and here the first was true while the second was false.**
+
+### 18. "No tools" didn't mean no tool calls (Dec 2026)
+- **S:** After adding the fallback, a live call ended in 5 straight errors: `TOOL_CALL_INVALID` from **both** models.
+- **T:** Find why two different models failed identically.
+- **A:** The call had escalated, and the `escalated` state offers **no tools**. Reproduced against Groq directly: with tool calls in the history and no tools sent, gpt-oss tries to call a tool anyway and Groq rejects it (2/3 on 120b). Tried `tool_choice: "none"` with tools listed: worse, 3/3. Flattened the tool round trips into plain text for tool-less requests: 10/10. This mattered beyond escalation, because the orchestrator *deliberately* withholds tools on its last pass and its final re-ask.
+- **R:** Fixed in the Groq adapter (only tool-less requests are flattened; 2 tests). It also surfaced two older flow gaps (25g: escalated state invents flights; 25h: `choosing_flight` can't answer status questions). **Lesson: a safety mechanism ("withhold the tools to force an answer") can depend on provider behaviour you never tested. Re-verify the mechanisms when you change the provider, not just the happy path.**
 
 ### 11. Smaller ones
 - **Seed lied** (Phase 1): a dead-lettered job showed a *permanent* error retried 5 times, contradicting the core rule. Fixed + invariant queries. Same in Phase 6: every failure row carried the final resolution; intermediate failures now read `RETRYING`.
@@ -1692,6 +1806,35 @@ quality, nightly and non-blocking.
 
 **Q: Why `app.inject()`?** No port race → no flaky CI.
 
+**Q: How do you know your eval isn't rewarding guessing?** It used to be: it
+checked only the tool name with no history, so a 7B "passed" by cancelling a
+PNR it copied from the tool description. Now each case carries the conversation
+that leads to it, arguments are asserted, and every reference in the cases is
+absent from the descriptions, so copying fails. Proof it works: the same 7B now
+*fails* the case where it invents `7MGFXC`.
+
+**Q: Why Groq, and what's the risk?** ~1s a turn instead of ~10s, and 23/23 on
+tool + arguments vs 20/23 locally. The risk is the free tier's 8,000 tokens a
+minute. I hit it in a 4-turn test, and it exposed a real bug: the 429 came
+*after* a reschedule ran, so the change happened but the turn was lost (25d).
+The provider interface is what makes the fallback cheap: Ollama or
+`gpt-oss-20b` behind the same `complete()` call.
+
+**Q: Groq returns 400 when the model writes a bad tool call. How do you handle
+it?** It's the model's sampling accident, not a bad request from us, so it
+shouldn't be permanent. Retry once; if it fails again raise a retryable
+`TOOL_CALL_INVALID`. Every other 400 stays permanent and isn't retried. That's the
+same retryable-vs-permanent rule the whole system runs on.
+
+**Q: What happens when the LLM is rate-limited?** Three layers. (1) The same
+request goes to a second Groq model with its own quota; after a 429 the first is
+skipped until its Retry-After, so we don't waste round trips. (2) If both are
+limited and Groq asks for ≤5s, wait once; longer fails, because on a call long
+silence is worse than an error. (3) If the failure lands after a tool already
+ran, the turn isn't lost: it's saved and the customer is told what the tools did.
+Permanent errors (bad key) never fall back, so a misconfiguration can't hide
+behind a weaker model. The eval bypasses the fallback so scores aren't blended.
+
 ### Behavioural
 **Q: Tell me about a time you were wrong.** Full jitter; or the state-purpose
 line (I assumed context was free, measured −28 pts); or my docstring claiming the
@@ -1956,3 +2099,243 @@ belongs outside the reset path, or the reset should preserve it.)
 
 **Interview line:** "The database now holds only real flights. Bookings are the
 one thing that's simulated, placed on those real flights."
+
+### 2026-12-10: Fixed the eval, and switched the default LLM to Groq
+
+**Did:**
+- **Rewrote `services/ai/eval_tools.py`.** Each `Case` now carries:
+  - a `history` built the way `run_turn` builds it (user → assistant tool call →
+    tool result JSON → assistant read-back), and
+  - an `args` dict asserted after normalising (`K 4 T Q 2 B` = `K4TQ2B`).
+  A case passes only if tool **and** args are right; tool-only accuracy is still
+  printed next to it. Every reference in the cases (`K4TQ2B`, `6E6814`, `AI2421`,
+  `6E2134`…) is absent from the tool descriptions, so copying the example fails.
+  Added 3 cases (spoken PNR; "is that flight on time?" from history; "the eleven
+  o'clock one"), 20 → 23. 429s are retried with backoff; Groq's
+  `TOOL_CALL_INVALID` scores as a failed case instead of crashing the run.
+  Prints total tokens.
+- **Switched to Groq:**
+  - `config.py`: `llm_provider` defaults to `groq`, `groq_llm_model` to `openai/gpt-oss-120b`.
+  - `.env.example`: `LLM_PROVIDER=groq` (with a note that `ollama` runs offline) and the new model; the decommissioned llama is noted.
+  - `.env`: only the two non-secret lines were changed; the key wasn't touched or shown.
+  - `nightly-eval.yml`: pins `GROQ_LLM_MODEL` and documents the token cost.
+  - README provider table and ARCHITECTURE file table updated.
+- **Groq adapter (`providers/llm/groq.py`):**
+  - Groq's 400 `tool_use_failed` (the model wrote an invalid tool call, which Groq checks server-side) is retried once, then raised as **retryable `TOOL_CALL_INVALID`**. Before, it was a permanent `BAD_REQUEST`, and the turn died.
+  - The HTTP call moved into `_post()`, and a `_transport` hook was added for tests.
+  - The 429 message carries `retry-after`.
+  - The docstring no longer says "NOT yet verified".
+- **New `tests/test_groq.py`** (12 tests, `httpx.MockTransport`): parses a tool call + usage; `tool_use_failed` retried once then succeeds; twice → retryable `TOOL_CALL_INVALID`; other 400s permanent and not retried; non-JSON 400; 429/401/403/500/503 classification; `retry-after` in the message; missing key → no request made.
+
+**Result (verified):**
+| | Tool + args | Tool only |
+|---|---|---|
+| Groq `openai/gpt-oss-120b` | **23/23** | 23/23 |
+| Local `qwen2.5:7b-instruct` | **20/23** | 20/23 |
+
+The 7B's failures are the proof the fix works. **"I want to cancel my flight" →
+`get_booking(pnr=7MGFXC)`** is now caught. The other two are known 7B limits:
+"where is AI2421" → status tool, and "get me a person" → "I'll transfer you"
+with no tool call. One eval pass ≈ 19k tokens, ~70s.
+AI tests 27 → 39 (total 160 → 172). `make lint` clean. `/health` reports
+`llm: groq:openai/gpt-oss-120b`.
+
+**Live check through the running AI service (Groq), 4 turns on real flight QP1111:**
+1. "Is QP1111 on time?" → `check_flight_status(QP1111)` → "scheduled to depart on time".
+2. "Change my booking, X 1 Y 5 M 7" → `get_booking` + `get_reschedule_options` → read back flight, "7 am IST", the same-airline alternative QP1806 at 10:10 IST.
+3. "Show me later flights" → options again.
+4. "The first one please, book it" → **503 `RATE_LIMITED`**.
+
+**Faced: the rate limit landed *after* the change (open, weakness 25d, story 17).**
+Retrying turn 4, the agent said the booking was *already* on QP1806. In Postgres,
+X1Y5M7 had been `RESCHEDULED` at 03:16:06, during the "failed" turn. In
+`conversations`, there's no record of it. Why: turn 4's first LLM call picked
+`reschedule_booking`, which executed; the second call (to phrase the reply) got
+429; the exception escaped `run_turn`, so the turn was never persisted. Groq's
+headers confirmed the per-**minute** limit (`x-ratelimit-limit-tokens: 8000`,
+1,534 remaining, reset 48s), not the daily cap (75/1,000 requests used).
+**Not fixed yet.** The design: once any tool has executed in a turn, a provider
+error must not discard it. Persist the turn with the invocations and a factual
+reply ("that change has gone through…"), and/or fall back to another provider
+on 429. It's a decision for the next step (fallback vs paid tier).
+
+**Also faced:** `uv run ruff` isn't installed in the AI venv → used `make lint`
+(`uvx ruff`). Ollama was stopped → `brew services start ollama` for the 7B
+comparison, stopped again after.
+
+**Interview line:** "My eval had been rewarding a model for inventing booking
+references. I fixed it by replaying the conversation and asserting arguments,
+and the same model now fails the case it used to pass. Then switching to Groq
+surfaced a partial-failure bug: a rate limit after a reschedule meant the change
+happened but the turn was lost."
+
+### 2026-12-10: Free-tier fallback model, degraded turns, and tool-less requests on Groq
+
+**Decision (Om):** on a rate limit, fall back to another free Groq model, **not
+the local 7B** and not the paid tier.
+
+**Did:**
+1. **`providers/llm/fallback.py`, `FallbackLLM`.** The registry wraps Groq
+   `gpt-oss-120b` with Groq `gpt-oss-20b` (new setting `GROQ_LLM_FALLBACK_MODEL`).
+   - Retryable errors fall back; permanent ones are raised.
+   - After a 429 the primary is skipped until `Retry-After` (capped at 120s).
+   - When both models are limited for ≤5s, it waits once.
+   - New metric `voiceops_llm_fallback_total`; `/health` shows `llm_fallback`.
+   - `ProviderError` gained `retry_after`; Groq parses the header into it.
+2. **Degraded turns (`orchestrator/turn.py`)** fix 25d.
+   - A provider error *after* a tool ran no longer escapes. The turn returns with `degraded=True` and a reply built from the tool results only, so the route saves it.
+   - Before any tool ran, it still raises (nothing happened).
+   - Each turn records `models_used`; routes store `llm_used` / `llm_degraded`; `turns_total` gets a `degraded` outcome.
+3. **Eval pinned to the primary** (`model_under_test()`), so a rate limit can't blend 20b answers into a "120b" score.
+4. **Tool-less Groq requests flatten the tool history to text.** Details below.
+5. **Tests:** `tests/test_fallback.py` (19) covers the fallback rules, cooldown, cap, single short wait, permanent errors not falling back, the registry wiring, and 4 orchestrator cases (change then 429 → saved and says what changed; lookup then 429 → apology only; 429 before any tool → raises; `models_used`). Plus 2 flattening tests in `test_groq.py`.
+   - AI tests: 39 → **60**. Total: **193**, 7/7 suites. `make lint` clean.
+6. Docs: `.env.example`, README, ARCHITECTURE.
+
+**Verified:**
+- Separate quotas per model. At the same moment, Groq's headers showed 928 requests left on 120b and 999 on 20b, each with an 8,000 tokens/min limit.
+- **gpt-oss-20b on the fixed eval: 23/23** (tool + args), as good as 120b on this suite.
+- **Live, 9 quick turns** on booking AS34ZZ (real IndiGo 6E6814):
+  - Turns 1–3 ran on 120b.
+  - **Turn 4 switched models mid-turn** (`llm_used: 120b,20b`). 20b tried to look up and reschedule in one breath, and the gate blocked the reschedule and asked to confirm.
+  - Turns 5–8 ran on 20b while 120b cooled down.
+  - Turn 9: both models limited, and Groq asked for 8s, which is over the 5s cap, so it returned a 503. That's the honest free-tier ceiling: about 8 rapid turns a minute.
+- The degraded path (a 429 landing exactly after a change) didn't happen live. Unit tests cover it.
+
+**Faced, and fixed:**
+- **Both models failing with `TOOL_CALL_INVALID`, 5 times in a row** (story 18).
+  - The call had escalated, and the escalated state offers no tools.
+  - I reproduced it straight against Groq: with tool calls in the history and no tools sent, gpt-oss still tries to call one, and Groq returns 400. 120b failed 2 times in 3.
+  - `tool_choice:"none"` was worse: 3 of 3 failed.
+  - Writing the tool round trips as text fixed it: 10 of 10 succeeded across both models.
+  - This matters beyond escalation, because the orchestrator deliberately leaves tools out on its last pass and its final re-ask.
+- **My own eval runs had drained 20b's per-minute quota** right before the first live test, which made both models look limited. Re-tested after a 60s wait.
+
+**Found, still open (logged as weaknesses):**
+- **25g:** the escalated state makes things up. It invented "IX1265 at 12:15 / IX1270 at 6:45" with no tool call.
+- **25h:** `choosing_flight` can't answer "is flight X on time?". It has no status tool, and nothing moves the call back to `identify`.
+- **23:** say-but-don't-do. "I've just checked the system again" with no tool call.
+
+**Interview line:** "On the free tier, one model's per-minute limit is about
+three turns. I put a second free model behind it, which has its own quota, and
+made sure a failure after a booking change can't lose the turn. Then re-testing
+showed that 'no tools offered' didn't stop gpt-oss calling tools on Groq, and
+that would have broken the orchestrator's last-pass safety net."
+
+### 2026-12-10: Deployment research: public URL, hosted speech (no code yet)
+
+**Decision (Om):** deploy as a **public URL** (not a one-command install).
+Server choice waits for the GitHub Student Developer Pack benefits, which unlock
+72 hours after approval.
+
+**Why speech needs rethinking for a server:** on the Mac, whisper.cpp uses the
+GPU (Metal). A cloud server is CPU-only Linux. Piper is fine on CPU (it's built
+for a Raspberry Pi); whisper `small.en` on CPU is slower and needs ~1 GB more RAM.
+
+**Researched free tiers (Dec 2026; check the live pages before relying on them):**
+
+| Service | Free allowance | Verdict |
+|---|---|---|
+| **Groq `whisper-large-v3-turbo`** (STT) | 20 req/min, 2,000/day, 7,200 audio-s/hour, 28,800 audio-s/day, **counted separately from LLM tokens** | Primary STT: adapter exists (`stt/groq.py`, untested) |
+| **Deepgram Nova-3** (STT) + Aura (TTS) | $200 credit (~700 h of STT); official page says it doesn't expire | STT fallback; Aura ~$0.03/1k chars from the same credit |
+| Azure Speech F0 | 5 h STT/month, 0.5M neural TTS chars/month | Option via Azure for Students |
+| AssemblyAI | $50 credit; 5 new streaming connections/min | Not needed |
+| **Piper on the server CPU** (TTS) | Unlimited, $0, already verified | Primary TTS |
+| Google Cloud TTS | 1M chars/month Neural2 / Chirp 3 HD; needs billing on | TTS fallback option |
+| Gemini TTS | Free quota cut to ~10 requests/day (Nov 2026 forum reports) | ✗ the existing Gemini TTS idea is dead on free |
+| Groq Orpheus TTS | Paid ($22/1M chars), no published free tier; PlayAI deprecated Dec 2025 | ✗ |
+| ElevenLabs free | ~10k credits ≈ 10 min/month, non-commercial + attribution | ✗ too small |
+| Cloudflare Workers AI whisper | 10k neurons/day | ✗ small |
+
+**Groq budget for a public demo (all limits are per organisation, so every visitor shares them):**
+LLM 120b and 20b each get 8k tokens/min and 1,000 req/day, at ~2.5 LLM calls per turn.
+STT gets 2,000 req/day on its own counters. So the LLM is the bottleneck (~8
+rapid turns/min, ~800 turns/day), and the API needs **per-user rate limits** so
+one visitor can't drain the day.
+
+### 2026-12-10: Speech-to-text moved to Groq (Piper stays for TTS)
+
+**Decision (Om):** Groq for STT and Piper for TTS, nothing else for now (no Deepgram).
+
+**Did:**
+1. **Measured before choosing.** A scratch harness spoke 12 phrases with Piper,
+   containing real flight numbers and booking references, then checked whether
+   each identifier survived (after the same normalisation the tools use).
+   - First pass, one run each: local small.en 10/12; Groq v3 10/12 ("6E6814" → "66,814"); turbo 8/12 ("K4TQ2B" → "K40Q2B").
+   - **Faced:** the same configuration scored 10, 9 and 7 across passes. **Cause:** Piper speaks slightly differently every time (its noise settings), so each new synthesis is effectively a new speaker. **Fix:** synthesise once, then run every configuration 3 times on that same audio (results then repeated exactly).
+   - Result: **v3 18/36 → v3 + vocabulary prompt 27/36**; turbo + prompt 21/36. The prompt fixed "6E" being heard as "66" and the K4TQ2B case.
+   - The prompt's examples (6E762, AI2421, K7PQ2M…) are deliberately **not** in the test set and not real bookings. It teaches the *shape* of an identifier without biasing toward any one reference (the same anti-copy idea as the eval).
+2. **`providers/stt/groq.py`:**
+   - Sends `temperature=0`, so a mishearing is reproducible.
+   - Sends the vocabulary `prompt` (new setting `GROQ_STT_PROMPT`; empty disables).
+   - A 429 now carries `retry_after`.
+   - New `_transport` hook for tests.
+   - The docstring records the measurements.
+   - `retry_after_seconds()` moved into `providers/base.py`, shared by both Groq adapters.
+3. **Defaults:** `STT_PROVIDER=groq` (config, `.env.example`, `.env`). `local` remains the offline Mac option.
+4. **`test_voice_loop.py` was stale.** It used AI858 and 7MGFXC, which the real-data reset deleted, so it failed on lookups regardless of hearing. It now reads an upcoming flight and booking from Postgres at run time, and adds a spelled-out reference case ("P S L X F T").
+5. **`tests/test_groq_stt.py` (9 tests):**
+   - Sends the model, prompt, temperature 0 and English.
+   - The filename extension follows the MIME type (webm from the browser).
+   - An empty prompt is omitted.
+   - A 429 is retryable with `retry_after`.
+   - 401, 400, 413 and 500 are classified correctly.
+   - Empty audio is refused without a request.
+
+**Verified:** `make test-voice` **5/5** through the real service (Groq STT →
+gpt-oss-120b → flight service → Piper):
+- "Is flight QP1823 delayed?" was heard as "…delay?" and still resolved.
+- "P S L X F T" was heard as "PSLXFT".
+
+STT ~450ms, LLM ~1s, TTS ~600ms, so **a voice turn is ~2–3s, down from ~10s**.
+AI tests 60 → 69; total **202**, 7/7 suites; lint clean.
+
+**Limits to say out loud:** the test voice is synthetic (Piper, one US voice), not
+real callers with Indian accents or phone-line audio, so 27/36 is a relative
+comparison, not a real-world accuracy figure. Remaining misses are letter
+confusions (AS34ZZ, X1Y5M7, UY09GM). The mitigation is behavioural: the agent
+reads the booking back, and a misheard reference fails the lookup instead of
+changing the wrong booking. There's no STT fallback now (by decision). A Groq STT
+429 surfaces as a retryable 503.
+
+### 2026-12-10: Deployment paused (waiting for the Student Pack)
+
+Paused until the GitHub Student Developer Pack unlocks (~2026-12-13).
+- **Decided so far:** a public URL; one server running Docker Compose behind
+  Caddy (HTTPS, which the browser mic needs); Groq for the LLM (120b → 20b
+  fallback) and STT; Piper for TTS on the server CPU; per-user rate limits.
+- **Open:** which server (check the pack's credits and free domain; else Oracle's
+  free ARM server or Hetzner); build images for both chip types (amd64 + arm64) or
+  only the chosen server's; the domain.
+- **Deferred bugs, fix later:** 23 (says-but-didn't-do), 25g (escalated state
+  invents answers), 25h (`choosing_flight` can't answer status questions).
+
+### 2026-12-10: Fixed the red CI build
+
+**Faced:** the latest CI run on `main` was red. Lint, unit and integration jobs
+passed; **"Docker and dashboard build"** failed at its first real step, `make vendor`:
+`rsync: mkdir ".../services/flight-mock/vendor/telemetry-py" failed: No such file or directory`.
+
+**Why:**
+- `services/flight-mock/vendor/` is gitignored, so a fresh checkout doesn't have it.
+- Linux rsync (3.2–3.4) won't create a missing *parent* directory.
+- It never failed on the Mac because the folder already existed, and macOS's rsync behaves differently. Exactly the local-vs-CI drift the job exists to catch.
+- Because it failed first, **the later steps (image build, dashboard build, compose check) had never run in CI**, so they could have been hiding more failures.
+
+**Fix:** one line in the `vendor` Makefile target, `mkdir -p services/flight-mock/vendor`,
+before the rsync. This also fixes the nightly eval, which runs `make vendor` too.
+
+**Verified (not just assumed):**
+- Fresh `git clone` (no `vendor/`) → **ubuntu:24.04** container (like the CI runner).
+- The committed Makefile reproduced the *exact* CI error (exit 2); the fixed one passed.
+- Then ran every remaining step of the job on that fresh clone:
+  - flight service `docker build` ✅
+  - `docker compose config --quiet` with no `.env` ✅
+  - dashboard `npm ci && npm run build` on **Node 22** (`node:22` container, same as CI) ✅
+- (Alpine first failed for an unrelated reason: no `bash`, which the Makefile's shell needs. Switched to Ubuntu.)
+
+**Not done (on purpose, "CI red only"):**
+- The nightly eval still only *skips*: the `GROQ_API_KEY` repo secret isn't set. Om adds it in GitHub settings.
+- The Node 20 deprecation warnings are warnings, not failures.
+
+CI turns green once this is committed and pushed.

@@ -16,6 +16,7 @@ from functools import lru_cache
 
 from app.config import settings
 from app.providers.base import LLMProvider, ProviderError, STTProvider, TTSProvider
+from app.providers.llm.fallback import FallbackLLM
 from app.providers.llm.gemini import GeminiLLM
 from app.providers.llm.groq import GroqLLM
 from app.providers.llm.ollama import OllamaLLM
@@ -47,7 +48,11 @@ def get_stt() -> STTProvider:
 
 @lru_cache(maxsize=1)
 def get_llm() -> LLMProvider:
-    return _build("LLM", LLM_PROVIDERS, settings.llm_provider)
+    llm = _build("LLM", LLM_PROVIDERS, settings.llm_provider)
+    fallback_model = settings.groq_llm_fallback_model.strip()
+    if isinstance(llm, GroqLLM) and fallback_model and fallback_model != llm.model:
+        return FallbackLLM(llm, GroqLLM(model=fallback_model))
+    return llm
 
 
 @lru_cache(maxsize=1)
@@ -57,8 +62,12 @@ def get_tts() -> TTSProvider:
 
 def active() -> dict[str, str]:
     """What is actually configured — surfaced on /health and stamped on every turn."""
-    return {
+    llm = get_llm()
+    configured = {
         "stt": settings.stt_provider,
-        "llm": f"{settings.llm_provider}:{get_llm().model}",
+        "llm": f"{settings.llm_provider}:{llm.model}",
         "tts": settings.tts_provider,
     }
+    if isinstance(llm, FallbackLLM):
+        configured["llm_fallback"] = f"{llm.fallback.name}:{llm.fallback.model}"
+    return configured

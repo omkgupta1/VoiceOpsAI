@@ -115,9 +115,10 @@ This is the heart of the project. It is written from raw Redis commands on purpo
 | `providers/base.py` | The contract. Any speech, language or voice provider must look like this. |
 | `providers/registry.py` | The only file that knows which provider is actually selected. Swapping = changing an env var. |
 | `providers/stt/local_whisper.py` | Speech → text using whisper.cpp on your Mac. |
-| `providers/stt/groq.py` | Same job, using Groq's free hosted API. |
-| `providers/llm/ollama.py` | The local language model (`qwen2.5:7b-instruct`) that picks tools. |
-| `providers/llm/groq.py` / `gemini.py` | Hosted alternatives. |
+| `providers/stt/groq.py` | The default speech → text: Groq `whisper-large-v3` with a vocabulary prompt (picked by measuring identifier accuracy). |
+| `providers/llm/groq.py` | The default language model (Groq `openai/gpt-oss-120b`, ~1s a turn) that picks tools. Retries once when Groq rejects the model's own tool call. |
+| `providers/llm/fallback.py` | Puts `gpt-oss-20b` behind `gpt-oss-120b`: a 429/5xx/timeout on the first goes to the second (separate free quota); after a 429 the first is skipped until its Retry-After. |
+| `providers/llm/ollama.py` / `gemini.py` | Alternatives: the local `qwen2.5:7b-instruct` (offline, ~10s a turn) and Gemini. |
 | `providers/tts/piper.py` | Text → speech. |
 
 **The orchestrator — where a turn actually happens**
@@ -146,7 +147,7 @@ This is the heart of the project. It is written from raw Redis commands on purpo
 
 | File | What it does |
 |---|---|
-| `eval_tools.py` | Measures how often the model picks the right tool. How prompt changes were proven, not guessed. |
+| `eval_tools.py` | Measures how often the model picks the right tool **with the right arguments**, each case replayed with the conversation that leads to it. How prompt changes were proven, not guessed. |
 | `test_voice_loop.py` | Speaks real audio at the agent, end to end. Needs the real model. |
 | `tests/test_gate.py` | Proves the confirmation gate blocks unconfirmed booking changes. |
 | `tests/test_tools.py` | Flight-number cleanup, tool descriptions, which tools are marked dangerous. |

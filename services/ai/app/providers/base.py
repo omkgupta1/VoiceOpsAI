@@ -43,6 +43,7 @@ class ProviderError(Exception):
         retryable: bool,
         code: str = "PROVIDER_ERROR",
         cause: Exception | None = None,
+        retry_after: float | None = None,
     ) -> None:
         super().__init__(f"[{provider}] {message}")
         self.provider = provider
@@ -50,6 +51,16 @@ class ProviderError(Exception):
         self.retryable = retryable
         self.code = code
         self.cause = cause
+        # Seconds the provider asked us to wait, when it said (HTTP Retry-After).
+        self.retry_after = retry_after
+
+
+def retry_after_seconds(value: str | None) -> float | None:
+    """An HTTP Retry-After header as seconds. Providers here send a number; a date is ignored."""
+    try:
+        return max(float(value), 0.0) if value else None
+    except ValueError:
+        return None
 
 
 # ---------- Speech to text ----------

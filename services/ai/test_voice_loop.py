@@ -10,7 +10,12 @@ failure mode that text tests structurally cannot — speech recognition mangling
 an identifier so a lookup that should succeed does not. `AI858` transcribing as
 `AI 858` or `AIA-858` is exactly the bug this exists to find.
 
-Requires: the AI service on :8000, the flight service on :8002, piper on PATH.
+The flight and booking are read from the database at run time. They used to be
+hard-coded (AI858, 7MGFXC), and the switch to real AirLabs flights deleted
+those rows, so the test failed on lookups no matter how well it heard.
+
+Requires: the AI service on :8000, the flight service on :8002, piper on PATH,
+and at least one upcoming synced flight (`make sync-flights`).
 
     make test-voice
 """
@@ -24,19 +29,37 @@ import tempfile
 from pathlib import Path
 
 import httpx
+import psycopg
 from app.config import resolve_path, settings
 
 GREEN, RED, DIM, RESET = "\033[32m", "\033[31m", "\033[2m", "\033[0m"
 
 AI_URL = f"http://localhost:{settings.ai_port}/v1/turn/audio"
 
-# (spoken phrase, tool that must be called and succeed)
-CASES: list[tuple[str, str]] = [
-    ("Is flight AI858 delayed?", "check_flight_status"),
-    ("What is the status of flight AI303?", "check_flight_status"),
-    ("I want to look up booking 7MGFXC", "get_booking"),
-    ("Can you put me through to a human agent?", "escalate_to_human"),
-]
+_LIVE = """
+    SELECT f.flight_number, b.pnr
+      FROM bookings b JOIN flights f ON f.id = b.flight_id
+     WHERE b.status = 'CONFIRMED' AND f.scheduled_departure > now() + interval '1 hour'
+     ORDER BY f.scheduled_departure
+     LIMIT 2
+"""
+
+
+def cases() -> list[tuple[str, str]]:
+    """(spoken phrase, tool that must be called and succeed), on data that exists now."""
+    with psycopg.connect(settings.database_url) as conn:
+        rows = conn.execute(_LIVE).fetchall()
+    if len(rows) < 2:
+        raise SystemExit("  no upcoming bookings — run `make sync-flights` first")
+    (flight_a, pnr_a), (flight_b, _) = rows
+    return [
+        (f"Is flight {flight_a} delayed?", "check_flight_status"),
+        (f"What is the status of flight {flight_b}?", "check_flight_status"),
+        (f"I want to look up booking {pnr_a}", "get_booking"),
+        # Spelled out, the way a caller reads a reference off a screen.
+        (f"My booking reference is {' '.join(pnr_a)}", "get_booking"),
+        ("Can you put me through to a human agent?", "escalate_to_human"),
+    ]
 
 
 def speak(text: str, target: Path) -> None:
@@ -47,12 +70,14 @@ def speak(text: str, target: Path) -> None:
 
 
 async def main() -> int:
-    print(f"\n  voice loop  {DIM}piper -> /v1/turn/audio -> whisper -> llm -> tools{RESET}\n")
+    print(f"\n  voice loop  {DIM}piper -> /v1/turn/audio -> {settings.stt_provider} stt -> "
+          f"llm -> tools{RESET}\n")
+    voice_cases = cases()
 
     passed = 0
     async with httpx.AsyncClient(timeout=180.0) as client:
         with tempfile.TemporaryDirectory(prefix="voiceops-loop-") as tmp:
-            for phrase, expected in CASES:
+            for phrase, expected in voice_cases:
                 wav = Path(tmp) / "q.wav"
                 speak(phrase, wav)
 
@@ -80,7 +105,7 @@ async def main() -> int:
                     print(f"        {RED}expected {expected}{RESET}")
                 print()
 
-    total = len(CASES)
+    total = len(voice_cases)
     colour = GREEN if passed == total else RED
     print(f"  {colour}{passed}/{total} voice turns resolved correctly{RESET}\n")
     return 0 if passed == total else 1

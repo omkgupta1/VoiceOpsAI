@@ -25,8 +25,8 @@ class Settings(BaseSettings):
     log_level: str = "info"
 
     # ---------- Provider selection ----------
-    stt_provider: str = "local"
-    llm_provider: str = "ollama"
+    stt_provider: str = "groq"
+    llm_provider: str = "groq"
     tts_provider: str = "piper"
 
     # ---------- Local runtimes ----------
@@ -41,8 +41,18 @@ class Settings(BaseSettings):
 
     # ---------- Hosted providers (free tiers) ----------
     groq_api_key: str = ""
-    groq_llm_model: str = "llama-3.3-70b-versatile"
+    groq_llm_model: str = "openai/gpt-oss-120b"
+    # Answers when the primary is rate-limited or down. Groq counts the free
+    # tier per model, so this has its own 8,000 tokens a minute. Empty disables.
+    groq_llm_fallback_model: str = "openai/gpt-oss-20b"
     groq_stt_model: str = "whisper-large-v3"
+    # Teaches Whisper what flight numbers and booking references look like.
+    # Examples are deliberately not real bookings. Measured: 18/36 -> 27/36
+    # identifiers intact. Empty disables.
+    groq_stt_prompt: str = (
+        "Airline customer service call. Flight numbers like 6E762, AI2421, QP1806, "
+        "SG160, IX1265. Booking references are six letters and digits, like K7PQ2M or ZX81LB."
+    )
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.0-flash"
 

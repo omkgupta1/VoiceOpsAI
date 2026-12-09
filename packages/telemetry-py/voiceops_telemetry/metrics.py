@@ -43,7 +43,7 @@ voice_stage_seconds = Histogram(
 turns_total = Counter(
     "voiceops_turns_total",
     "Conversation turns completed, by how they ended.",
-    ["outcome"],  # answered | escalated | failed
+    ["outcome"],  # answered | escalated | degraded | failed
 )
 
 tool_calls_total = Counter(
@@ -57,6 +57,12 @@ tool_duration_seconds = Histogram(
     "Time for one tool call, including the downstream HTTP request.",
     ["tool"],
     buckets=TOOL_BUCKETS,
+)
+
+llm_fallback_total = Counter(
+    "voiceops_llm_fallback_total",
+    "LLM requests answered by the fallback model instead of the primary, by why.",
+    ["primary", "fallback", "reason"],  # reason: the primary's error code, or COOLDOWN
 )
 
 confirmation_gate_total = Counter(

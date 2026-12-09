@@ -173,6 +173,8 @@ test-queue: ## Verify priority, crash recovery, backoff, DLQ and idempotency
 
 
 vendor: ## Copy the shared telemetry package into the flight service build context
+	@# vendor/ is gitignored, so a fresh checkout (CI) has no parent for rsync to copy into.
+	@mkdir -p services/flight-mock/vendor
 	@rsync -a --delete --exclude '__pycache__' --exclude '*.egg-info' \
 	  packages/telemetry-py/ services/flight-mock/vendor/telemetry-py/
 

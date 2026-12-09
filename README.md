@@ -64,8 +64,8 @@ Each layer is swappable via `.env`, with a free local option and a free hosted o
 
 | Layer | `local` | Hosted |
 |---|---|---|
-| STT | whisper.cpp (Metal) | Groq `whisper-large-v3` |
-| LLM | Ollama `qwen2.5:7b-instruct` | Groq or Gemini Flash |
+| STT | whisper.cpp (Metal) | **Groq `whisper-large-v3` + vocabulary prompt (default)** |
+| LLM | Ollama `qwen2.5:7b-instruct` | **Groq `openai/gpt-oss-120b` (default), falling back to `gpt-oss-20b` when rate-limited**, or Gemini Flash |
 | TTS | Piper | Gemini TTS |
 
 > Ollama and whisper.cpp run **natively on the host**, not in Docker — Docker Desktop on

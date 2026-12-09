@@ -17,6 +17,7 @@ Two things it guarantees:
 from __future__ import annotations
 
 import json
+import re
 import time
 from dataclasses import dataclass, field
 from typing import Any
@@ -95,6 +96,12 @@ class TurnResult:
     # Where the conversation sits in its flow, carried to the next turn.
     flow_id: str = ""
     flow_state: str = ""
+    # Every model that answered a call in this turn, in order ("groq:model").
+    # More than one means the fallback took over part-way.
+    models_used: list[str] = field(default_factory=list)
+    # True when the model failed after a tool had already run, so the reply was
+    # written from what the tools did rather than by the model.
+    degraded: bool = False
 
 
 # Said to the customer when the model produced no usable text. Better a plain
@@ -113,6 +120,36 @@ _NEEDS_READBACK = (
     "flight and the date, and ask them to confirm. Only call this tool after they "
     "have answered."
 )
+
+def _reply_from_invocations(invocations: list[ToolInvocation]) -> str:
+    """
+    What to tell the customer when the model is unavailable but tools already ran.
+
+    Built only from what the tools reported, never from what the model intended:
+    if a booking was changed, the customer must hear that it was, and if nothing
+    was, they must not be told otherwise.
+    """
+    said: list[str] = []
+    for invocation in invocations:
+        pnr = _identifier(invocation.arguments.get("pnr"))
+        if invocation.error_code == "QUEUED_FOR_RETRY":
+            said.append(
+                f"Your request for booking {pnr} is in hand and will be completed "
+                "automatically, so you don't need to call back."
+            )
+        elif invocation.ok and invocation.name == "cancel_booking":
+            said.append(f"Booking {pnr} has been cancelled.")
+        elif invocation.ok and invocation.name == "reschedule_booking":
+            flight = _identifier(invocation.arguments.get("flight_number"))
+            said.append(f"Booking {pnr} has been moved to flight {flight}.")
+    if not said:
+        return _FALLBACK_REPLY
+    return " ".join(said) + " I'm having a technical problem, so I can't say more right now."
+
+
+def _identifier(value: Any) -> str:
+    return re.sub(r"[^A-Z0-9]", "", str(value or "").upper())
+
 
 _SAME_TURN = (
     "CONFIRMATION_REQUIRED: nothing has been changed. You have just looked this "
@@ -152,8 +189,11 @@ async def run_turn(
     # Tools that actually executed this turn, as opposed to ones that were blocked.
     executed_this_turn = 0
     provider = model = ""
+    models_used: list[str] = []
     truncated = False
     reply: str | None = None
+    # Set when the model fails after a tool has already run this turn.
+    degraded = False
 
     for iteration in range(1, max(settings.max_tool_iterations, 1) + 1):
         iterations = iteration
@@ -165,30 +205,44 @@ async def run_turn(
         # state, and the next choice must be made from that state's tools.
         specs = registry.specs(flow.state(current_state).tools) if offer_tools else None
 
-        with telemetry.span(
-            "llm.complete",
-            kind=telemetry.SpanKind.CLIENT,
-            attributes={
-                "llm.iteration": iteration,
-                "llm.tools_offered": len(specs) if specs else 0,
-                "flow.state": current_state,
-            },
-        ) as llm_span:
-            response = await llm.complete(messages, specs)
-            llm_span.set_attribute("llm.provider", response.provider)
-            llm_span.set_attribute("llm.model", response.model)
-            llm_span.set_attribute("llm.duration_ms", response.duration_ms)
-            llm_span.set_attribute("llm.wants_tools", response.wants_tools)
-            if response.wants_tools:
-                llm_span.set_attribute(
-                    "llm.tools_requested", [c.name for c in response.tool_calls]
-                )
+        # A provider failure before any tool has run fails the whole turn, and
+        # that is the truth: nothing happened, and the caller can retry. After a
+        # tool has run it is not. A booking may already be cancelled or moved,
+        # and failing the request would tell the customer "error" about a change
+        # that went through, and drop the turn from the transcript. Seen live:
+        # a 429 on the call that writes the reply, after a reschedule had run.
+        try:
+            with telemetry.span(
+                "llm.complete",
+                kind=telemetry.SpanKind.CLIENT,
+                attributes={
+                    "llm.iteration": iteration,
+                    "llm.tools_offered": len(specs) if specs else 0,
+                    "flow.state": current_state,
+                },
+            ) as llm_span:
+                response = await llm.complete(messages, specs)
+                llm_span.set_attribute("llm.provider", response.provider)
+                llm_span.set_attribute("llm.model", response.model)
+                llm_span.set_attribute("llm.duration_ms", response.duration_ms)
+                llm_span.set_attribute("llm.wants_tools", response.wants_tools)
+                if response.wants_tools:
+                    llm_span.set_attribute(
+                        "llm.tools_requested", [c.name for c in response.tool_calls]
+                    )
+        except ProviderError:
+            if executed_this_turn == 0:
+                raise
+            degraded = True
+            break
 
         metrics.voice_stage_seconds.labels("llm", response.provider).observe(
             response.duration_ms / 1000
         )
         llm_ms += response.duration_ms
         provider, model = response.provider, response.model
+        if (used := f"{response.provider}:{response.model}") not in models_used:
+            models_used.append(used)
 
         if not response.wants_tools:
             reply = (response.content or "").strip() or None
@@ -369,16 +423,20 @@ async def run_turn(
     else:
         truncated = True
 
-    if reply is None:
+    if reply is None and degraded:
+        # The model is unavailable; asking it again would only fail again.
+        reply = _reply_from_invocations(invocations)
+    elif reply is None:
         # Either the loop ran out, or the model returned tool calls with no prose.
-        # Ask once more with no tools available; if that also fails, apologise
-        # rather than play silence.
+        # Ask once more with no tools available; if that also fails, say what the
+        # tools did rather than play silence.
         try:
             final = await llm.complete(messages, None)
             llm_ms += final.duration_ms
             reply = (final.content or "").strip() or _FALLBACK_REPLY
         except ProviderError:
-            reply = _FALLBACK_REPLY
+            degraded = True
+            reply = _reply_from_invocations(invocations)
 
     escalated = any(i.name == "escalate_to_human" and i.ok for i in invocations)
 
@@ -405,4 +463,6 @@ async def run_turn(
         queued_jobs=queued_jobs,
         flow_id=flow.id,
         flow_state=current_state,
+        models_used=models_used,
+        degraded=degraded,
     )
