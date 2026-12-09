@@ -27,6 +27,7 @@ NODE_ENV_SETUP := export PATH="$$HOME/.local/share/fnm/aliases/default/bin:$$PAT
         vendor traces grafana metrics test-trace \
         test test-unit test-integration test-load lint lint-fix \
         migrate migrate-status seed reference db-reset chaos chaos-status chaos-off \
+        sync-flights flights-status \
         ai eval test-gate test-voice worker queue test-queue api test-rbac web
 
 help: ## Show this help
@@ -95,6 +96,14 @@ db-reset: ## Drop everything and rebuild: migrate + seed from scratch
 	@$(MAKE) reference
 	@$(MAKE) seed
 
+
+sync-flights: ## Pull real departures from AirLabs now (1 query per route; the worker does this every 8h)
+	@curl -sf -X POST http://localhost:$(FLIGHT_MOCK_PORT)/admin/flights/sync | python3 -m json.tool \
+	  || echo "  sync failed — is the flight service up (make up), and is AIRLABS_API_KEY set?"
+
+flights-status: ## Real-flight sync state: last sync, upcoming flights, AirLabs budget used
+	@curl -sf http://localhost:$(FLIGHT_MOCK_PORT)/admin/flights/sync | python3 -m json.tool \
+	  || echo "  flight service is not reachable on :$(FLIGHT_MOCK_PORT)"
 
 chaos: ## Break the flight service: make chaos S=flaky|hard_down|slow|rate_limited|timeouts|corrupt
 	@curl -sf -X POST http://localhost:$(FLIGHT_MOCK_PORT)/admin/chaos/scenario/$(S) > /dev/null \

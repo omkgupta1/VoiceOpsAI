@@ -19,6 +19,7 @@ from pydantic import BaseModel
 from app import errors
 from app.config import settings
 from app.db import execute, fetch_all, fetch_one
+from app.localtime import spoken
 
 router = APIRouter(prefix="/v1/bookings", tags=["bookings"])
 
@@ -28,10 +29,14 @@ BOOKING_SELECT = """
            c.full_name, c.phone, c.email,
            f.id AS flight_id, f.flight_number, f.airline, f.origin, f.destination,
            f.scheduled_departure, f.scheduled_arrival, f.status AS flight_status,
-           f.delay_minutes, f.gate, f.terminal
+           f.delay_minutes, f.gate, f.terminal,
+           o.city AS origin_city, d.city AS destination_city,
+           o.timezone AS origin_tz, d.timezone AS destination_tz
     FROM bookings b
     JOIN customers c ON c.id = b.customer_id
     JOIN flights   f ON f.id = b.flight_id
+    LEFT JOIN airports o ON o.iata = f.origin
+    LEFT JOIN airports d ON d.iata = f.destination
     WHERE upper(b.pnr) = upper(%s)
 """
 
@@ -62,8 +67,12 @@ def _shape(row: dict) -> dict:
             "airline": row["airline"],
             "origin": row["origin"],
             "destination": row["destination"],
+            "origin_city": row["origin_city"],
+            "destination_city": row["destination_city"],
             "scheduled_departure": row["scheduled_departure"],
             "scheduled_arrival": row["scheduled_arrival"],
+            "departure_local": spoken(row["scheduled_departure"], row["origin_tz"]),
+            "arrival_local": spoken(row["scheduled_arrival"], row["destination_tz"]),
             "status": row["flight_status"],
             "delay_minutes": row["delay_minutes"],
             "gate": row["gate"],
@@ -146,19 +155,21 @@ async def reschedule_options(pnr: str) -> dict:
     if row["status"] != "CONFIRMED":
         raise errors.not_reschedulable(f"A booking in state {row['status']} cannot be rescheduled")
 
+    # Same route and same airline. With real schedules a route is served by
+    # several carriers, and an Air India ticket cannot be moved onto IndiGo.
     options = await fetch_all(
         """
         SELECT id, flight_number, airline, origin, destination,
                scheduled_departure, scheduled_arrival, status
         FROM flights
-        WHERE origin = %s AND destination = %s
+        WHERE origin = %s AND destination = %s AND airline = %s
           AND id <> %s
           AND scheduled_departure > now() + interval '3 hours'
           AND status NOT IN ('CANCELLED', 'DIVERTED')
         ORDER BY scheduled_departure
         LIMIT 5
         """,
-        (row["origin"], row["destination"], row["flight_id"]),
+        (row["origin"], row["destination"], row["airline"], row["flight_id"]),
     )
     if not options:
         raise errors.no_alternatives(pnr)
@@ -168,7 +179,9 @@ async def reschedule_options(pnr: str) -> dict:
         "current_flight": {
             "flight_number": row["flight_number"],
             "scheduled_departure": row["scheduled_departure"],
+            "departure_local": spoken(row["scheduled_departure"], row["origin_tz"]),
         },
+        # Every option is on the booking's route, so its airports' clocks apply.
         "options": [
             {
                 "flight_id": str(o["id"]),
@@ -178,6 +191,8 @@ async def reschedule_options(pnr: str) -> dict:
                 "destination": o["destination"],
                 "scheduled_departure": o["scheduled_departure"],
                 "scheduled_arrival": o["scheduled_arrival"],
+                "departure_local": spoken(o["scheduled_departure"], row["origin_tz"]),
+                "arrival_local": spoken(o["scheduled_arrival"], row["destination_tz"]),
                 "status": o["status"],
             }
             for o in options
@@ -202,7 +217,7 @@ async def reschedule_booking(pnr: str, body: RescheduleRequest) -> dict:
 
     target = await fetch_one(
         """
-        SELECT id, flight_number, origin, destination,
+        SELECT id, flight_number, airline, origin, destination,
                scheduled_departure, scheduled_arrival, status
         FROM flights WHERE id = %s
         """,
@@ -215,6 +230,8 @@ async def reschedule_booking(pnr: str, body: RescheduleRequest) -> dict:
     # silently move someone to a different city would be a real incident.
     if (target["origin"], target["destination"]) != (row["origin"], row["destination"]):
         raise errors.not_reschedulable("The replacement flight must serve the same route")
+    if target["airline"] != row["airline"]:
+        raise errors.not_reschedulable("The replacement flight must be operated by the same airline")
     if target["status"] in ("CANCELLED", "DIVERTED"):
         raise errors.not_reschedulable("The replacement flight is not operating")
     if target["scheduled_departure"] <= datetime.now(UTC):
@@ -231,12 +248,15 @@ async def reschedule_booking(pnr: str, body: RescheduleRequest) -> dict:
         "previous_flight": {
             "flight_number": row["flight_number"],
             "scheduled_departure": row["scheduled_departure"],
+            "departure_local": spoken(row["scheduled_departure"], row["origin_tz"]),
         },
         "new_flight": {
             "flight_id": str(target["id"]),
             "flight_number": target["flight_number"],
             "scheduled_departure": target["scheduled_departure"],
             "scheduled_arrival": target["scheduled_arrival"],
+            "departure_local": spoken(target["scheduled_departure"], row["origin_tz"]),
+            "arrival_local": spoken(target["scheduled_arrival"], row["destination_tz"]),
         },
         "message": f"Booking moved to {target['flight_number']}.",
     }

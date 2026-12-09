@@ -44,5 +44,36 @@ class Settings(BaseSettings):
     # How close to departure a booking stops being cancellable.
     cancellation_cutoff_hours: int = 2
 
+    # ---------- Real flight data (AirLabs) ----------
+    # "airlabs" syncs real departures; "seed" uses only scripts/seed.py's invented
+    # flights. Left empty, the choice follows the key: real data when one is set,
+    # seed otherwise — so CI and a fresh clone work offline without configuration.
+    flight_data_source: str = ""
+    airlabs_api_key: str = ""
+    # One query per route per sync. Four routes, three syncs a day is ~360 of the
+    # free plan's 1,000 queries a month.
+    airlabs_routes: str = "DEL-BOM,BOM-DEL,DEL-BLR,BLR-DEL"
+    # Hard stop for the month, under the plan's 1,000 to leave room for mistakes.
+    airlabs_monthly_budget: int = 950
+    # On-demand lookups (a caller asks about a flight we have not synced) are
+    # capped per day so a burst of questions cannot eat the sync's budget.
+    airlabs_lookup_daily_limit: int = 15
+
+    @property
+    def data_source(self) -> str:
+        chosen = self.flight_data_source.strip().lower()
+        if chosen in ("airlabs", "seed"):
+            return chosen
+        return "airlabs" if self.airlabs_api_key.strip() else "seed"
+
+    @property
+    def routes(self) -> list[tuple[str, str]]:
+        pairs = []
+        for item in self.airlabs_routes.split(","):
+            origin, _, destination = item.strip().upper().partition("-")
+            if len(origin) == 3 and len(destination) == 3:
+                pairs.append((origin, destination))
+        return pairs
+
 
 settings = Settings()

@@ -42,14 +42,17 @@ class JobFailure(Exception):
     service: str = "unknown"
 
 
-async def _flight_call(method: str, path: str, json_body: dict | None = None) -> dict[str, Any]:
+async def _flight_call(
+    method: str, path: str, json_body: dict | None = None, *, timeout_sec: float | None = None
+) -> dict[str, Any]:
     url = f"{settings.flight_api_base_url.rstrip('/')}{path}"
+    timeout = timeout_sec or settings.flight_api_timeout_sec
     try:
-        async with httpx.AsyncClient(timeout=settings.flight_api_timeout_sec) as client:
+        async with httpx.AsyncClient(timeout=timeout) as client:
             response = await client.request(method, url, json=json_body)
     except httpx.TimeoutException as exc:
         raise JobFailure(
-            f"flight service did not respond within {settings.flight_api_timeout_sec}s",
+            f"flight service did not respond within {timeout}s",
             code="UPSTREAM_TIMEOUT", service="flight-api",
         ) from exc
     except httpx.HTTPError as exc:
@@ -144,9 +147,28 @@ async def scheduled_callback(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+async def sync_flights(payload: dict[str, Any]) -> dict[str, Any]:
+    """
+    Pull real departures into the flight service.
+
+    Enqueued by the scheduler every few hours. It runs as a job rather than a
+    timer inside the flight service so an AirLabs outage gets the same backoff,
+    retry and dead-letter handling as any other failure, and shows up on the
+    dashboard's queue view instead of in a log nobody reads.
+    """
+    result = await _flight_call(
+        "POST", "/admin/flights/sync", timeout_sec=settings.flight_sync_timeout_sec
+    )
+    return {
+        key: result.get(key)
+        for key in ("source", "skipped", "flights_upserted", "flights_new", "bookings_created")
+    }
+
+
 HANDLERS = {
     "cancel_booking": cancel_booking,
     "reschedule_booking": reschedule_booking,
     "check_refund_status": check_refund_status,
     "scheduled_callback": scheduled_callback,
+    "sync_flights": sync_flights,
 }

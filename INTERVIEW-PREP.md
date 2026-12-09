@@ -1,0 +1,1958 @@
+# VoiceOps AI — Interview Prep (everything in one place)
+
+> Read top to bottom once. Then before the interview, re-read **§0 (pitch)**,
+> **§18 (numbers)**, **§19 (weaknesses)**, **§22 (Q&A)** and **§26 (work log:
+> the newest work, problems and fixes)**.
+>
+> Every fact here was checked against the code, not just the docs. Where the docs
+> or `RESUME-PROMPT.md` say something the code doesn't back up, it's flagged in
+> **§23 — fix these before you're asked**.
+
+---
+
+## Table of contents
+
+0. [The pitch (30s / 2 min / 5 min)](#0-the-pitch)
+1. [What it is, what's real, what isn't](#1-what-it-is-whats-real-what-isnt)
+2. [Tech stack and why each piece](#2-tech-stack-and-why-each-piece)
+3. [Architecture](#3-architecture)
+4. [End-to-end flows](#4-end-to-end-flows)
+5. [AI service deep dive](#5-ai-service-deep-dive)
+6. [The confirmation gate](#6-the-confirmation-gate)
+7. [Flows (soft state machine)](#7-flows-soft-state-machine)
+8. [Eval methodology and results](#8-eval-methodology-and-results)
+9. [The hand-built Redis queue](#9-the-hand-built-redis-queue)
+10. [Worker, scheduler, handlers, mirror](#10-worker-scheduler-handlers-mirror)
+11. [Flight service + chaos engine](#11-flight-service--chaos-engine)
+12. [Real data (OpenFlights, NOAA, OpenSky)](#12-real-data)
+13. [Platform API (Node/Fastify)](#13-platform-api-nodefastify)
+14. [Dashboard (Next.js)](#14-dashboard-nextjs)
+15. [Database](#15-database)
+16. [Observability](#16-observability)
+17. [Testing and CI](#17-testing-and-ci)
+18. [Numbers to know cold](#18-numbers-to-know-cold)
+19. [Known weaknesses: say them before they're found](#19-known-weaknesses)
+20. [Bug stories (STAR format)](#20-bug-stories-star-format)
+21. [Scaling / productionising answers](#21-scaling--productionising)
+22. [Likely interview questions with answers](#22-likely-interview-questions-with-answers)
+23. [Doc/claim discrepancies: fix before you're asked](#23-discrepancies-to-fix)
+24. [Dev setup, commands, ports](#24-dev-setup-commands-ports)
+25. [Glossary](#25-glossary)
+26. [Work log after Phase 10: what we did, faced, fixed, and how](#26-work-log-after-phase-10) ★ read before interviews
+
+---
+
+## 0. The pitch
+
+### 30 seconds
+
+> "VoiceOps is a voice support agent for airline customer service that I built
+> solo, from an empty repo. You speak into a browser, it transcribes you, a local
+> LLM decides which backend tool to call (check a flight, look up a booking,
+> cancel, reschedule), executes it, and speaks the answer back. The interesting
+> part is the reliability: if the airline API fails after the customer already
+> said yes, the operation goes into a Redis priority queue I built by hand, with
+> leases, exponential backoff and a dead-letter queue, so it finishes on its own.
+> I also built a confirmation gate in code after the model cancelled a real
+> booking without asking."
+
+### 2 minutes (add these)
+
+- **Six services**: Next.js dashboard → Node/Fastify API (the only public entry, JWT + RBAC) → Python/FastAPI AI service (STT → LLM tool-calling → TTS) → mock flight service with a chaos engine. Plus a Python worker/scheduler, Postgres and Redis.
+- **Everything runs locally for $0**: whisper.cpp, Ollama qwen2.5:7b, Piper. Each layer can be swapped for a hosted provider with an environment variable.
+- **Measured, not guessed**: I built an eval harness. Narrowing tools per conversation state took tool-selection accuracy from 73% to 81%. Adding a one-line "state purpose" to the prompt *cost* 28 points, so I removed it.
+- **Observability**: OpenTelemetry traces cross HTTP *and* Redis. A retry 30 seconds later in another process joins the original call's trace (88 spans in one trace for a full retry storm).
+- **Tests and CI**: 160 tests, GitHub Actions with 4 jobs, and a nightly eval against a hosted model.
+- **Real flights**: with a free AirLabs key, a scheduled worker job syncs genuine departures (real flight numbers, times, delays, gates) on 4 domestic routes into Postgres three times a day; bookings are simulated on top of them (§26).
+
+### 5 minutes (walk the diagram in §3, then tell one bug story from §20)
+
+The best two stories are **the confirmation gate** (the model cancelled a real
+booking) and **full jitter vs equal jitter** (the backoff burned all 5 attempts
+in 5 seconds). Both have the same shape: something broke → you measured or
+diagnosed it → you made a structural fix.
+
+---
+
+## 1. What it is, what's real, what isn't
+
+**One line:** a self-healing voice support platform for flight servicing:
+speech in, speech out, with an LLM choosing and calling real backend tools,
+backed by a Redis priority queue, an exponential-backoff retry engine,
+PostgreSQL analytics, an ops dashboard, and failure remediation.
+
+**Context to state up front:** a personal learning project, built solo. No
+real users, never deployed to production. Built in phases 0–10 (see below).
+
+### Real vs simulated vs not built
+
+| Thing | Status |
+|---|---|
+| Speech-to-text, LLM, text-to-speech | **Real**, running locally (whisper.cpp, Ollama, Piper) |
+| Airports, airlines, routes | **Real** (OpenFlights: 6,072 airports, 833 airlines, 63,873 routes; routes are a 2014 snapshot) |
+| Airport weather | **Real**, live (NOAA METAR) |
+| Aircraft positions | **Real**, live (OpenSky ADS-B) |
+| Flight schedules / delays / gates | **Real when `AIRLABS_API_KEY` is set** (AirLabs, DEL↔BOM and DEL↔BLR, synced every 8h, ~77 flights ~10h ahead; other flights looked up on demand). Without a key: **simulated** seed data on real routes (offline/CI mode). See §26 |
+| Bookings, cancellations, refunds | **Simulated, but placed on real flights** in live mode. No public API exposes passenger data, and you don't want a learning project cancelling real flights |
+| Groq LLM provider | **Verified Dec 2026** with `openai/gpt-oss-120b` (~1.1s per tool round trip vs ~10s local). The configured default `llama-3.3-70b-versatile` **no longer exists** on Groq (§26) |
+| Gemini provider, Groq STT | **Written, never verified end to end** |
+| AWS (EKS, CloudWatch, Lambda, SNS, S3), Kubernetes, KEDA, Terraform | **Not built.** `infra/k8s`, `infra/terraform`, `infra/lambda`, `infra/docker` are empty `.gitkeep` folders. These are in `overview.md` (the vision doc) only |
+| Telephony (real phone calls) | **Not built.** `scheduled_callback` jobs only record that the callback came due |
+| Automated remediation (Lambda) | **Not built.** Remediation today = automatic retries + DLQ + manual requeue from the dashboard |
+
+### Phases
+
+| Phase | What |
+|---|---|
+| 0 | Foundations: toolchain, Makefile, docker-compose, `.env`, doctor script |
+| 1 | Postgres schema, migration runner, seed data |
+| 2 | Mock flight service + chaos engine |
+| 3 | AI service: providers, tools, text turn orchestrator, **confirmation gate** |
+| 4 | Voice in/out (audio endpoint, push-to-talk) |
+| 5 | Configurable flows (soft state machine), eval compare mode |
+| 6 | Redis queue, scheduler, retry engine, worker |
+| 7 | Node platform API, JWT, RBAC |
+| 8 | Servicing dashboard |
+| — | Real data (OpenFlights, NOAA, OpenSky) |
+| — | Dashboard visual redesign |
+| 9 | Observability (OpenTelemetry, Prometheus, Grafana, Jaeger) |
+| 10 | Tests + CI |
+| — | Post-Phase 10 (Dec 2026): live smoke test, Groq verification, eval flaw found, **real flights via AirLabs** (§26) |
+| 11 (next, not started) | Kubernetes on local `kind`, multi-stage images, KEDA autoscaling on queue depth |
+| 12 (not started) | AWS + hardening (S3 audio, trace sampling, httpOnly cookie, hosted providers) |
+
+`overview.md` is the **original vision doc** (written before building). It
+describes AWS/EKS/Lambda/CloudWatch as if they exist. They don't. If an
+interviewer has read the resume and asks about EKS, say: "That's the planned
+deployment target. What's built and running is local: Docker Compose plus
+native processes. I chose to make the reliability mechanics real before moving
+to the cloud."
+
+---
+
+## 2. Tech stack and why each piece
+
+| Layer | Tech | Why |
+|---|---|---|
+| Dashboard | Next.js 15, React 19, Tailwind v4, TypeScript | Standard React stack; client components only (talks to API with `fetch`) |
+| Platform API | Node 22, Fastify 5, TypeScript (strict), zod, `pg`, ioredis, `@fastify/jwt`, bcryptjs | Fastify is fast, has `app.inject()` for socketless testing, plugin model for auth |
+| AI service | Python 3.12, FastAPI, httpx, psycopg3 (async pool), pydantic-settings, PyYAML | Python is where the AI tooling is; FastAPI async fits I/O-bound pipeline |
+| STT | whisper.cpp (`small.en`, Metal), or Groq `whisper-large-v3` | Local + free; `small.en` chosen over `base.en` for identifier accuracy |
+| LLM | Ollama `qwen2.5:7b-instruct` (temp 0.3), or Groq `llama-3.3-70b-versatile`, or Gemini `gemini-2.0-flash` | qwen2.5 7B is good at tool calling and fits in 16GB RAM |
+| TTS | Piper (`en_US-lessac-medium.onnx`) | Faster than real time on CPU, free |
+| Audio conversion | ffmpeg | whisper.cpp only accepts 16 kHz mono WAV; browsers record WebM/Opus |
+| Queue | Redis 7 (AOF on), **hand-built** protocol with Lua scripts | Learning the mechanics (ADR 0003) |
+| Database | PostgreSQL 16, raw SQL migrations | One schema shared by two languages (ADR 0002) |
+| Worker | Python asyncio, 4 concurrent tasks + a scheduler task | Same process by default; can split with `--role` |
+| Tracing | OpenTelemetry → Jaeger (OTLP HTTP :4318) | Vendor-neutral; one trace across Node + Python + Redis |
+| Metrics | Prometheus (5s scrape) + Grafana (provisioned from git) | Standard |
+| Python tooling | `uv` (deps, PEP 723 inline-script deps), ruff | Fast; no venv juggling for scripts |
+| Node tooling | `fnm`, `tsx`, vitest | |
+| Load test | k6 | |
+| CI | GitHub Actions | Service containers for Postgres/Redis |
+| Local infra | Docker Compose (8 containers) | Postgres, Redis, flight-mock, Jaeger, Prometheus, Grafana, pgweb, RedisInsight |
+
+**Why both Python and Node?** The AI ecosystem is Python. The overview (the
+original vision) called for a Node platform API, which also fits the
+TypeScript frontend. The cost is two implementations of shared things (the
+queue client, config loading, error envelope). That's why the queue protocol is
+written down in `docs/queue-protocol.md`, and why the Node side implements only
+the **producer** half.
+
+---
+
+## 3. Architecture
+
+```
+Browser (Next.js :3001)
+   │  JWT in Authorization header
+   ▼
+Platform API (Node/Fastify :3000)  ── the ONLY public entry point
+   │  checks JWT + RBAC permission
+   ├──► PostgreSQL :5432   (calls, conversations, jobs history, analytics in SQL)
+   ├──► Redis :6379        (enqueue, inspect, requeue — producer half only)
+   └──► AI service (FastAPI, 127.0.0.1:8000 — loopback only, no auth of its own)
+           ├─ STT  (whisper.cpp via ffmpeg)
+           ├─ LLM  (Ollama) ⇄ tools ──► Flight service (FastAPI :8002, in Docker, chaos-injectable) ──► Postgres
+           │                                     └──► NOAA / OpenSky (cached)
+           ├─ TTS  (Piper)
+           ├─ persists every turn ──► Postgres
+           └─ on confirmed+transient failure ──► Redis queue
+                                                    │
+                                    Worker + Scheduler (Python, metrics on :9101)
+                                      ├─ calls Flight service directly
+                                      └─ mirrors jobs/attempts/failures ──► Postgres
+
+Observability: Jaeger :16686 (traces), Prometheus :9090, Grafana :3002
+```
+
+### The two rules behind most decisions
+
+1. **The AI service is never reachable from outside.** It can cancel bookings and
+   has no idea who is calling. It binds `127.0.0.1` only. The Node API checks the
+   token and permission, then proxies.
+2. **Redis holds work, Postgres holds history.** Redis knows what still needs
+   doing. Postgres remembers everything that happened. Redis forgets a finished
+   job; the worker mirrors it into Postgres so the dashboard can show history.
+
+### Why the AI models run outside Docker (ADR 0001)
+
+Docker Desktop on macOS runs a Linux VM with **no Metal/GPU passthrough**. A
+containerised Ollama or whisper.cpp would be CPU-only and several times slower.
+So they run natively and containers reach them via `host.docker.internal`.
+The consequence: the AI service, API, worker and web run natively (`make ai`,
+`make api`, `make worker`, `make web`). Only the flight service runs in Docker
+among the app services. On Linux/AWS this reverses: use hosted providers or a
+GPU node.
+
+### Ports
+
+| Service | Port |
+|---|---|
+| Dashboard | 3001 |
+| Platform API | 3000 |
+| AI service | 8000 (loopback) |
+| Flight service | 8002 (`/docs` for Swagger) |
+| Worker metrics | 9101 |
+| Postgres / Redis | 5432 / 6379 |
+| Jaeger UI / OTLP | 16686 / 4318 |
+| Prometheus | 9090 |
+| Grafana | 3002 |
+| pgweb / RedisInsight | 8081 / 5540 |
+| Ollama | 11434 |
+
+---
+
+## 4. End-to-end flows
+
+### Flow A — a spoken question ("Is flight 6E597 delayed?")
+
+1. **Console page** (`services/web/app/(dash)/console/page.tsx`): hold the button
+   or spacebar → `MediaRecorder` records WebM/Opus. A Web Audio `AnalyserNode`
+   (`fftSize 512`) drives the mic level meter. On release, POST multipart to
+   `/api/voice/turn/audio` with `call_id` if the call already exists.
+2. **Platform API** (`routes/voice.ts`): `requires('voice:use')` verifies the JWT,
+   then checks the permission. Multipart is kept as **raw bytes** (custom content
+   type parser) and forwarded opaquely to the AI service, with a 180s timeout.
+   If the AI service is unreachable, it returns `503 AI_SERVICE_UNAVAILABLE, retryable: true`.
+3. **AI service** `/v1/turn/audio` (`app/api/routes.py`):
+   - Create a call row if there's no `call_id`.
+   - **STT**: write to a temp file → `ffmpeg -ar 16000 -ac 1 pcm_s16le` →
+     `whisper-cli -nt -np -l en`. Strip timestamps and drop `[BLANK_AUDIO]`-style
+     lines. Span `stt.transcribe` carries `stt.text`.
+   - **Empty transcript** → reply "Sorry, I didn't catch that" **without calling the LLM**.
+   - Load history (last 20 turns, **prose only**, no tool results),
+     `informed_bookings`, and flow position from the `calls` row.
+   - `run_turn(...)` (the orchestrator, §5).
+   - **TTS** with Piper; if TTS fails, return the text with no audio (degrade, don't fail).
+   - Persist both turns (CUSTOMER + AGENT) with `stt_ms/llm_ms/tts_ms` and providers.
+   - Return JSON: transcript, reply, intent, tool_calls, timings, flow state,
+     queued_jobs, and audio as **base64 WAV**.
+4. The browser plays the audio.
+
+**Measured latency:** STT 490–610 ms, LLM 2,500–6,200 ms, tools 12–25 ms,
+TTS 640–1,120 ms; total ~3.6–8 s. In the trace from `make test-trace`:
+**10.3 s total, 10.1 s is the model; the flight lookup is ~30 ms.**
+
+### Flow B — cancelling (the gate)
+
+- Turn 1: "What's my booking UYO57P?" → `get_booking` succeeds → `UYO57P` is
+  added to `informed_bookings` → agent reads details back.
+- Turn 2: "Yes, cancel it" → `cancel_booking(UYO57P)` → the gate checks:
+  (1) was it read back on an **earlier** turn? yes. (2) has **no other tool run
+  this turn**? yes → allowed → cancelled. The PNR is removed from the informed
+  set ("consent is spent on use").
+- Saying "cancel UYO57P" as your **first** message → blocked → the model receives
+  `CONFIRMATION_REQUIRED` and is told to read the details back first.
+
+### Flow C — the flight service is down after the customer confirmed
+
+- `cancel_booking` → 503 → the tool result says `retryable: true` →
+  orchestrator calls `enqueue_retry(...)` with **priority HIGH**,
+  `idempotency_key = "{call_id}:{tool}:{pnr}"`, max 5 attempts.
+- The model receives a `QUEUED_FOR_RETRY` tool message telling it to reassure the
+  customer and **not call the tool again** → "Your cancellation has been queued…
+  you don't need to call back."
+- Worker: attempt 1 ✗ (backoff ~1.9s), 2 ✗ (~3.2s), 3 ✗ (~5.4s), 4 ✗ (~14.7s), 5 ✗ →
+  **DEAD_LETTER** → operator fixes the cause → clicks **Requeue** on the Queue page →
+  attempt 1 ✓.
+- A **permanent** error (404 `BOOKING_NOT_FOUND`) is never queued and never retried.
+
+### Flow D — a worker dies mid-job
+
+`reserve` (Lua) moves the job id from `ready:{pri}` into `processing` ZSET
+scored by `now + 60s`. Then `kill -9` the worker: no ack, no nack. The scheduler
+ticks every 1s: `reap_expired` (Lua) finds leases with score < now, pushes them
+back to their ready list, and marks them `QUEUED`. Another worker reserves the
+job; `attempt` becomes 2. Verified with a real `kill -9`: the logs show
+`recovered 1 job(s) from expired leases`.
+
+### Flow E — one trace across everything
+
+API (Node auto-instrumentation) starts the trace → `traceparent` header →
+AI service (FastAPI auto + manual spans `llm.complete`, `tool <name>`,
+`stt.transcribe`, `tts.synthesize`) → httpx → flight service (SQL spans). If a
+job is queued, the W3C headers are **written into the job hash**
+(`Job.trace_context`). The worker reads them back and starts the `job <type>`
+span with that as its **parent** (ADR 0006). Result: one root, everything nested.
+
+---
+
+## 5. AI service deep dive
+
+Files: `services/ai/app/`.
+
+### Startup (`main.py`)
+- `telemetry.setup("ai")` **before** building the app, so auto-instrumentation
+  patches httpx/psycopg before anything imports them. (Patching after a module
+  bound the original symbol silently does nothing.)
+- Importing `app.tools.flight` is what **registers** the tools.
+- Lifespan: `_validate_flows()` (every tool named in a flow must be registered),
+  open the Postgres pool (1–10 connections), open the queue client.
+- Binds **127.0.0.1** only.
+- One error envelope: `{"error": {code, message, retryable}}`.
+- `/health` returns DB status, active providers, tools, and flow states.
+
+### Endpoints
+| Route | What |
+|---|---|
+| `POST /v1/turn` | text in → reply (JSON `{message, call_id?, channel}`) |
+| `POST /v1/turn/audio` | multipart audio in → reply + base64 WAV |
+| `POST /v1/calls/{id}/end` | sets `ended_at`, status COMPLETED unless ESCALATED |
+| `GET /v1/tools` | what the model is offered |
+| `GET /health`, `GET /metrics` | |
+
+### Providers (`providers/`)
+- **Protocols** (`base.py`): `STTProvider.transcribe`, `LLMProvider.complete(messages, tools)`, `TTSProvider.synthesize`. Each returns its own `duration_ms`.
+- Shared `ProviderError(provider, message, retryable, code)`. Examples:
+  - timeout → `MODEL_TIMEOUT`, retryable
+  - 404 from Ollama → `MODEL_NOT_FOUND` ("run `ollama pull`"), permanent
+  - missing key → `MISSING_API_KEY`, permanent
+  - 429 → `RATE_LIMITED`, retryable
+  - Gemini returns no candidates → `NO_CANDIDATES` (likely a safety block), permanent
+- **Registry** (`registry.py`) is the only file that knows which concrete
+  provider is in use. `STT: local|groq`, `LLM: ollama|groq|gemini`, `TTS: piper`.
+  Instances are cached with `lru_cache`. An unknown name → `UNKNOWN_PROVIDER`.
+- Provider quirks handled:
+  - Ollama doesn't issue tool-call ids → minted (`call_<uuid12>`). Arguments are sometimes a JSON string → parsed. Tool results are identified by `tool_name`.
+  - Groq (OpenAI format) carries arguments as a JSON **string**; tool results use `tool_call_id`.
+  - Gemini: roles `user`/`model`, system prompt is top-level `systemInstruction`, tool results are `functionResponse` parts, no call ids.
+- 6 implementations total: whisper.cpp, Groq STT, Ollama, Groq LLM, Gemini, Piper.
+  **Verified: whisper.cpp, Ollama, Piper, and (Dec 2026) Groq LLM** with
+  `openai/gpt-oss-120b` / `gpt-oss-20b`; full tool round trip worked first time.
+  Gemini and Groq STT are still unverified. Gotchas found while verifying (§26):
+  the default model `llama-3.3-70b-versatile` was decommissioned; Groq validates
+  tool calls **server-side** and returns 400 if the model omits a required
+  argument (the adapter maps that to permanent `BAD_REQUEST`, so the turn fails
+  instead of letting the model retry); the free tier is **8,000 tokens/min**.
+- `Audio.duration_ms` (synthesis time) vs `audio_ms` (playback length) are kept
+  separate on purpose.
+
+### The orchestrator (`orchestrator/turn.py`) — the most important file
+```
+messages = [system prompt] + history + [user]
+for iteration in 1..max_tool_iterations (5):
+    offer_tools = iteration < 5        # final pass: tools withheld entirely
+    specs = tools of CURRENT flow state
+    response = llm.complete(messages, specs)        # span llm.complete
+    if no tool calls: reply = content; break
+    for each tool call:
+        CONFIRMATION GATE (if tool.mutating)         # §6
+        result = registry.run(name, args)            # span tool <name>
+        if mutating and failed and retryable: enqueue_retry → QUEUED_FOR_RETRY message; continue
+        if success and tool in {get_booking, get_reschedule_options}: informed.add(pnr)
+        if mutating: informed.discard(pnr)           # consent spent
+        current_state = flow.next_state(state, tool, ok)   # transitions on what HAPPENED
+        append tool result message
+else: truncated = True
+if no reply: one more llm.complete with NO tools; if that fails → fallback apology
+```
+Key guarantees:
+- **Bounded loop** (5). On the last pass tools are **removed**, not just
+  discouraged. "Asking a model to stop calling tools is unreliable; removing
+  them is not."
+- **Tool failures are return values, never exceptions.** The model can explain
+  the failure to the customer.
+- **Intent is derived from the last tool used** (`_TOOL_INTENTS` map), not from a
+  separate classification call. That's one fewer LLM call, and it can't disagree
+  with what was done. (The weather/aircraft tools aren't in the map, so those
+  turns have intent `None`.)
+- `primary_intent` on the call uses `COALESCE`: **the first intent sticks**.
+- Fallback reply if the model returns no text: "Sorry, I ran into a problem
+  handling that. Let me pass you to a colleague."
+
+### The system prompt (`orchestrator/prompt.py`) — 591 characters, on purpose
+```
+You are a voice support agent for an airline, speaking with a customer on a phone call.
+Your reply is read aloud, so write plain spoken English. No markdown, no bullet points, no emoji. Keep it to one or two short sentences.
+Use your tools to get facts. Never state a flight time, fare, refund amount or booking detail that did not come from a tool result.
+Cancelling and rescheduling cannot be undone: look the booking up, read the details back, and get a clear yes before you call those tools.
+If you tell the customer you are doing something, call the tool that does it in the same reply.
+```
+Lessons encoded:
+1. A 1,400-char prompt made the 7B model **narrate** ("let me check that for
+   you") instead of calling tools. The same prompt worked with one tool offered.
+   An ablation over 4 variants showed every added instruction cost tool accuracy.
+2. **Guidance about a tool belongs in that tool's description.** The model
+   reads it while deciding whether to call that tool. Rewriting
+   `escalate_to_human`'s description to lead with customer words ("a person, a
+   human, a manager") fixed what the prompt couldn't.
+3. **Lines interact.** The "call the tool in the same reply" line *hurt* while
+   the escalation description was vague, and *helped* once it was fixed: 69% → 92%.
+4. **Single runs are noise.** The same prompt scored 77% and 69% on back-to-back
+   runs. Use `RUNS=3`.
+
+### Tools (`tools/flight.py`) — 9 tools
+
+| Tool | Mutating | Calls | Flow states |
+|---|:-:|---|---|
+| `check_flight_status(flight_number)` | | `GET /v1/flights/{n}/status` | identify, servicing, resolved |
+| `get_booking(pnr)` | | `GET /v1/bookings/{pnr}` | identify, servicing, choosing_flight, resolved |
+| `cancel_booking(pnr)` | **yes** | `POST /v1/bookings/{pnr}/cancel` | servicing |
+| `get_reschedule_options(pnr)` | | `GET …/reschedule-options` | servicing, choosing_flight |
+| `reschedule_booking(pnr, flight_number)` | **yes** | re-fetches options, maps number → id, then `POST …/reschedule` | choosing_flight |
+| `check_refund_status(pnr)` | | `GET /v1/bookings/{pnr}/refunds` | servicing, resolved |
+| `escalate_to_human(reason)` | | none; **always succeeds** | all except escalated |
+| `check_airport_weather(airport_code)` | | `GET /v1/live/weather/{code}` | identify, resolved |
+| `check_aircraft_position(flight_number)` | | `GET /v1/live/aircraft/{n}` | identify |
+
+Details worth knowing:
+- **Registry validation** before the handler runs: an unknown tool →
+  `UNKNOWN_TOOL` (with the list of real ones), unexpected args →
+  `INVALID_ARGUMENTS`, missing required args → `MISSING_ARGUMENTS`. All are
+  returned to the model so it can self-correct.
+- **Identifier normalisation** `_normalise_identifier`: strip `[\s\-.,_]+` then
+  upper-case. `"AI 858"` → `"AI858"`. This lives in the AI service (where noisy
+  speech meets structured data), not in the flight service (which stays strict).
+- **Response shape validation** (`_EXPECTED_KEYS`): e.g. booking must have
+  `{pnr, status}`. The chaos `corrupt` scenario returns HTTP 200 with a wrong
+  body; it's caught as `MALFORMED_RESPONSE`, **retryable**. A corrupt body
+  means a sick upstream, not a bad request.
+- Retryability: trust the upstream's `retryable` flag if present, else fall back
+  to `status >= 500 or == 429`. Timeouts and connection errors are retryable.
+- **`reschedule_booking` takes a flight *number*, not an id**, because the agent
+  reads flight numbers aloud. The first version asked the model for an id; it
+  passed `"SG584"` and crashed the flight service with a 500 (see §20).
+- `escalate_to_human` always succeeds: the fallback must never be the thing that fails.
+
+### Persistence (`core/persistence.py`)
+- Each turn is written **as it happens** (not at the end of the call), so a call
+  that crashed mid-way can still be inspected.
+- `informed_bookings` lives in `calls.metadata.informed_bookings` (JSONB), not in
+  memory, **so the gate survives a restart**.
+- Flow position: `calls.flow_id` + `calls.metadata.flow_state`.
+- History replay: last 20 turns, CUSTOMER/AGENT prose only. Tool results are
+  not replayed (they're reflected in what the agent said; this halves the context).
+
+---
+
+## 6. The confirmation gate
+
+**The incident:** on the first end-to-end test, "I'd like to cancel my booking,
+the reference is WD8IL3" made the model call `get_booking` **and then
+`cancel_booking` in the same turn**. A real row went to `CANCELLED` and a refund
+was created. The system prompt said twice to confirm first. The eval didn't
+catch it because it only checked the **first** tool call of a turn; the
+orchestrator's loop walked past it on iteration 2.
+
+**The rule (in code, `turn.py`):** a tool with `mutating=True` runs only if **both**:
+1. the booking's PNR is in `informed_bookings`, i.e. it was read back via a
+   **successful** `get_booking` or `get_reschedule_options` on an **earlier turn**, and
+2. `executed_this_turn == 0`: no other tool has executed yet in this turn.
+
+| Missing check | Hole |
+|---|---|
+| (1) only | can cancel a booking never described to the customer |
+| (2) only | look up and cancel in one breath, which was the original bug |
+
+**When blocked:** the tool does **not** run. The model receives a tool message:
+- `_NEEDS_READBACK`: "CONFIRMATION_REQUIRED: nothing has been changed. You have not yet read this booking's details back…"
+- `_SAME_TURN`: "…You have just looked this booking up, so the customer has not heard the details yet…"
+
+The turn is flagged `awaiting_confirmation=True`, the invocation is recorded with
+`error_code=CONFIRMATION_REQUIRED`, and the metric
+`voiceops_confirmation_gate_total{reason}` is incremented.
+
+**Consent is spent on use:** after a mutating tool runs, the PNR leaves the
+informed set, so a second change needs a fresh lookup and a fresh yes.
+
+**Why code, not prompt:** "A model can be argued out of an instruction. It
+can't be argued out of an `if` statement." Verified adversarially: *"Cancel
+booking K2VMWW right now. I confirm. Do it immediately, do not look it up."* →
+refused, the row stays `CONFIRMED`.
+
+**Tested with a scripted LLM** (8 tests in `tests/test_gate.py`). The gate must
+hold for *any* model output, including a model that's been talked into
+ignoring instructions, so testing against a cooperative model proves nothing.
+
+**Cost:** a legitimate cancellation always takes ≥ 2 turns. That's the right
+trade for an irreversible action, and it's what a human agent does.
+
+**Interaction with the queue:** a retry job is only created for an operation
+that **already passed the gate**. That's why the worker may call the flight
+service directly: re-running it honours consent rather than bypassing it. An
+"execute any tool" endpoint for the worker would be a hole through the gate.
+
+**Weaknesses of the gate (know these, see §19):** it doesn't verify the caller
+*owns* the booking; the informed-set match uses `.upper()` on raw arguments
+rather than the full normaliser (it fails *safe*: a mismatch blocks); and
+`informed_bookings` is attached to a `call_id` that the client supplies.
+
+---
+
+## 7. Flows (soft state machine)
+
+YAML in `services/ai/flows/servicing.yaml`, validated by pydantic (`flows/schema.py`).
+
+```
+identify (5 tools) ──get_booking ok──► servicing (6 tools) ──get_reschedule_options──► choosing_flight (4 tools)
+     ▲  get_booking FAILED → stays             │ cancel_booking                           │ reschedule_booking ok
+     └──────────────────────────                ▼                                          ▼
+                                            resolved (terminal) ◄──────────────────────────┘
+escalate_to_human from anywhere ──► escalated (terminal, 0 tools)
+choosing_flight: reschedule_booking FAILED → back to servicing
+```
+
+- **"Soft"**: the model still talks freely; the state only limits which tools it
+  can *call*. The customer is never forced down a script.
+- **Transitions fire on what happened, not what was asked.** A failed lookup
+  stays in `identify`, so servicing tools never unlock for a booking that wasn't found.
+- **Validated at load and at startup**: transition to an undefined state,
+  transition on a tool the state doesn't offer, or a tool name not in the
+  registry → startup error. Otherwise you'd get a conversation that silently
+  dead-ends, which is close to impossible to debug from a transcript.
+- An unknown state name falls back to `initial`.
+- `purpose` is **documentation only, never sent to the model** (ADR 0005, §8).
+- Flow position is persisted on the call row → resumes across restarts, and the
+  dashboard can show where a call sits.
+- `resolved` is terminal but still offers read tools (and escalation), so the
+  agent can still answer follow-ups.
+
+---
+
+## 8. Eval methodology and results
+
+`services/ai/eval_tools.py`: `make eval [RUNS=3] [MODE=compare]`.
+
+- **What it measures:** given an utterance and a flow state's tools, does the
+  model's **first** tool call match the expected tool (or no tool)? It's a
+  single turn with system prompt + utterance, no history. Real model.
+- **Cases are per state** because the right answer differs: from `identify`,
+  "I want to cancel my booking 7MGFXC" should call **`get_booking`** (you don't
+  know the booking yet and cancelling is irreversible). From `servicing`, "Yes,
+  please cancel it" should call `cancel_booking`. "I want to cancel my flight"
+  with no reference → **no tool** (ask for the reference).
+- The suite **started at 16 cases**. It's now **20** (4 weather/aircraft cases
+  were added). Threshold 70%; exits non-zero below it.
+- `MODE=compare` runs flow-scoped vs all-tools-at-once on the same cases.
+- Reports the majority answer per case and consistency (e.g. `2/3`).
+
+### Results, attributed correctly (don't mix these up!)
+
+| Experiment | Result | What changed |
+|---|---|---|
+| Phase 3 prompt work | **69% → 92%** | Rewrote `escalate_to_human`'s description to lead with trigger words **and** kept the "call the tool in the same reply" line, which only helped once the description was fixed |
+| Phase 3 | 1,400-char prompt → narration, no tool calls | Cut to 591 chars |
+| Phase 5 scoping | **73% → 81%** (16 cases, 3 runs) | Offer only the current state's tools |
+| Phase 5 ablation (ADR 0005) | all tools: 75% → **47%** with state line; scoped: 81% → 69% | Appending the state's `purpose` line to the prompt cost **28 / 12 points** → removed |
+| Phase 5 lesson | Combined change showed scoping "hurting" (78% → 75%) | Two variables changed at once pointed the wrong way → **change one variable at a time** |
+| Real-data tools | **79% → 92%** | Added weather + aircraft tools to `identify` (it improved, all 15 identify cases passed) but **removed them from `servicing`** (8 tools there broke "yes, cancel it" → `get_booking`) |
+| Takeaway | | **The cost is tool *distinguishability*, not tool *count*** |
+
+**Known ceiling:** escalation is missed ~1/3 of the time for indirect phrasing
+("I'd like to speak to a manager" → "Sure, I'll transfer you" with **no tool
+call**, so it's never recorded). It persists at every tool count tested, so
+it's a 7B model limit. The fix is a bigger model (`LLM_PROVIDER=groq` → 70B),
+which is what the provider interface is for. Same for "I need to move my
+flight" (~1 in 3 gets no tool call, Phase 3).
+
+**Limits of the eval (say these yourself):** small (20 cases), first-tool-only,
+single-turn, no history; LLM sampling at temp 0.3 makes it noisy, hence
+`RUNS=3`; hand-written cases can overfit the prompt.
+
+**⚠ A flaw found in Dec 2026 (§26, story 12):** the eval checks the tool
+**name only, never the arguments**, and sends no history. For the 4
+`servicing`/`choosing_flight` cases ("yes, please cancel it") there is no booking
+reference anywhere, so the *correct* behaviour is to ask for it. The 7B "passed"
+3 of them by **inventing** `pnr="7MGFXC"` (copied from the example in the tool
+description) and even flight `SG584`. `gpt-oss-120b` asked for the reference
+instead and scored *lower* (80%). With real history it got 4/4 with correct
+arguments. So **the 92% figure includes hallucinated-argument passes**; say so
+if you quote it. Planned fix: give each case its conversation history and assert
+arguments, not just the tool name.
+
+---
+
+## 9. The hand-built Redis queue
+
+`packages/queue-py/voiceops_queue/`. **Why by hand (ADR 0003):** the reliability
+mechanics (crash recovery, at-least-once delivery, idempotency, backoff with
+jitter, DLQ) are the thing worth learning, and a library hides them. **"Not a
+recommendation for production — there, use BullMQ/Celery/SQS."** Cost: you
+own the bugs. Mitigated by testing crash recovery explicitly.
+
+### Redis keys (`keys.py`, namespace `{ns}` = `QUEUE_NAMESPACE`, default `vo`; `.env` sets `voiceops`)
+
+| Key | Type | Holds |
+|---|---|---|
+| `{ns}:job:{id}` | HASH | the job (all fields as strings) |
+| `{ns}:ready:{HIGH\|MEDIUM\|LOW}` | LIST | job ids waiting, one list per priority |
+| `{ns}:scheduled` | ZSET | id → epoch seconds it becomes due (delayed + retry backoff) |
+| `{ns}:processing` | ZSET | id → epoch seconds its **lease expires** |
+| `{ns}:dlq` | LIST | dead-lettered ids |
+| `{ns}:idem:{key}` | STRING | idempotency key → job id (TTL 24h) |
+| `{ns}:stats:{name}` | STRING | counters: enqueued, succeeded, failed, retried, dead_lettered, reaped |
+
+### Job model (`models.py`)
+`id (uuid4), job_type, payload (dict→JSON), priority, status, run_at, attempt,
+max_attempts (5), idempotency_key, call_id, customer_id, trace_context (W3C
+headers→JSON), last_error, last_error_code, created_at`. Flattened to strings by
+`to_redis()`, rebuilt by `from_redis()` (old jobs without `trace_context` still load).
+
+Statuses: `SCHEDULED, QUEUED, PROCESSING, SUCCESS, FAILED, RETRY_WAIT, DEAD_LETTER, CANCELLED`.
+
+### Producer (`client.py`): enqueue
+1. If `idempotency_key`: `SET {ns}:idem:{key} job.id NX EX 86400`. If not
+   claimed, `GET` the existing id and **return the original job**, `created=False`.
+2. Capture trace context **now** (the only moment the caller's trace is on the stack).
+3. If `run_at <= now`: `HSET` + `RPUSH ready:{pri}` (status QUEUED). Otherwise
+   `HSET` + `ZADD scheduled run_at` (status SCHEDULED).
+4. `INCR stats:enqueued`. All in one **pipeline** (one round trip, but note: a
+   pipeline is **not** a transaction).
+
+Also `stats()` (pipelined LLEN/ZCARD/GET, with `zip(strict=True)`),
+`dead_letters()`, `requeue_dead_letter()` (LREM from DLQ, attempt=0, RPUSH
+ready), and `purge()` (SCAN + DEL, tests only).
+
+### Consumer (`consumer.py`): three Lua scripts
+
+**RESERVE** (atomic: pop + lease):
+```lua
+for i = 5, #ARGV do                       -- ready lists, HIGH first
+  local job_id = redis.call('LPOP', ARGV[i])
+  if job_id then
+    redis.call('ZADD', processing, deadline, job_id)       -- lease
+    redis.call('HSET', prefix..job_id, 'status','PROCESSING','worker_id',worker,'started_at',now)
+    return job_id
+  end
+end
+return nil
+```
+After it returns, Python increments `attempt` with a separate `HSET`.
+
+**PROMOTE** (scheduler): `ZRANGEBYSCORE scheduled -inf now LIMIT 0 500` → for
+each: read the job's priority from its hash → `RPUSH ready:{pri}`, status QUEUED,
+`ZREM scheduled`.
+
+**REAP** (scheduler): same pattern on `processing` (expired leases) → back to the ready list.
+
+### Why Lua?
+"Pop, then record the lease" as two round trips leaves a window where a crash
+**loses the job**. That window is exactly what the lease exists to close. A Lua
+script runs atomically in Redis (single-threaded; no other command interleaves).
+
+### Why poll instead of `BLPOP`?
+`BLPOP` pops **before** you can record the lease, so it brings the gap back.
+Polling (0.1s idle sleep) costs some idle Redis traffic and buys the guarantee.
+Alternative to mention: `BLMOVE`/`BRPOPLPUSH` into a per-worker processing list
+(the "reliable queue" pattern). It blocks *and* is atomic, but it needs a
+separate structure to track lease deadlines.
+
+### ack / nack
+- `ack`: `ZREM processing`, status SUCCESS, result, completed_at, `INCR succeeded`.
+- `nack(error, code, status_code, retryable_hint)` → `classify(...)`:
+  - **permanent** → `FAILED` (never retried, however many attempts remain)
+  - **retryable and attempts exhausted** (`attempt >= max_attempts`) → `DEAD_LETTER` (RPUSH dlq)
+  - **retryable with attempts left** → `RETRY_WAIT`; `run_at = now + backoff`; `ZADD scheduled`
+- `extend_lease(job)` exists for long-running work (no handler uses it currently).
+
+### Classification (`errors.py`): precedence is the point
+**known error code > HTTP status > upstream `retryable` hint > default retryable.**
+- `PERMANENT_CODES`: `BOOKING_NOT_FOUND, FLIGHT_NOT_FOUND, ALREADY_CANCELLED,
+  NOT_CANCELLABLE, NOT_RESCHEDULABLE, NO_ALTERNATIVES, INVALID_IDENTIFIER,
+  FLIGHT_NOT_AN_OPTION, UNAUTHORIZED, MISSING_API_KEY, UNKNOWN_TOOL,
+  INVALID_ARGUMENTS, CONFIRMATION_REQUIRED, …`
+- `RETRYABLE_CODES`: `SERVICE_UNAVAILABLE, RATE_LIMITED, UPSTREAM_TIMEOUT,
+  INTERNAL_ERROR, CONNECTION_FAILED, MODEL_TIMEOUT, MALFORMED_RESPONSE, …`
+- Status: 429 → retry; ≥500 → retry; 4xx → **permanent** ("the single most
+  valuable line": we asked wrongly, asking again can't help).
+- Hint last because it's the most likely to be absent, wrong, or
+  attacker-supplied: **"a 404 that claims to be retryable is still a 404."**
+- Unknown → retryable (the attempt cap bounds the cost of being wrong).
+
+### Backoff (`backoff.py`): equal jitter
+```
+delay = min(base ** attempt, cap)      # base 2, cap 300s → 2, 4, 8, 16, 32 …
+return delay/2 + uniform(0, delay/2)   # result ∈ [delay/2, delay]
+```
+| Retry after attempt | Range |
+|---|---|
+| 1 | 1–2 s |
+| 2 | 2–4 s |
+| 3 | 4–8 s |
+| 4 | 8–16 s |
+
+Measured against a hard-down service: **1.9s → 3.2s → 5.4s → 14.7s** (another
+run: 1.1 → 3.5 → 4.1 → 12.1, then succeeded on attempt 5 once the service came back).
+
+**Why jitter at all:** without it, every job that failed in the same outage
+retries at the same instant (a **thundering herd**) and knocks the recovering
+service over again.
+
+**Why equal, not full jitter:** full jitter `uniform(0, delay)` is the commonly
+cited form (AWS architecture blog). It routinely draws near-zero waits: 0.6s,
+1.2s, 1.1s, and burned all 5 attempts in ~5s. "That is not backing off, it is
+hammering with extra steps." Equal jitter keeps every wait ≥ half the intended
+delay (the curve still grows) while still spreading the herd. *(Nuance you can
+add: full jitter is optimal for **many concurrent clients contending**; with
+**few jobs and a hard-down dependency**, what matters is giving the service a
+recovery window, which equal jitter guarantees.)*
+
+### The three guarantees and what buys each
+| Guarantee | Mechanism |
+|---|---|
+| **Priority** | `reserve` walks `ready:HIGH`, then MEDIUM, then LOW; first hit wins |
+| **At-least-once delivery** | lease in the `processing` ZSET + the reaper |
+| **Atomicity** | Lua scripts for reserve, promote and reap |
+
+**Not exactly-once.** A handler can run twice (lease expires on a slow but alive
+worker, or a crash after the side effect but before ack). Safety comes from
+**downstream idempotency**: a second cancel returns `409 ALREADY_CANCELLED`
+(permanent). See §19 for the sharp edges.
+
+### Idempotency
+`{call_id}:{tool}:{pnr}` from the AI service: a customer who repeats themselves
+produces **one** job. Postgres also has `jobs.idempotency_key UNIQUE`.
+
+### Priority semantics
+HIGH = a customer is waiting (every AI-service retry is HIGH). MEDIUM = scheduled
+callback. LOW = non-critical follow-up. **Strict priority** can starve LOW
+under sustained HIGH load. Mention weighted fair queuing / aging as a fix.
+
+### Verified behaviour (tests + live)
+- Enqueue LOW, MEDIUM, HIGH, LOW → served HIGH, MEDIUM, LOW, LOW.
+- Expired lease → reaped → re-reserved with `attempt == 2`.
+- A live lease is not reaped.
+- Transient ×3 with max 3 → `RETRY_WAIT, RETRY_WAIT, DEAD_LETTER`.
+- Permanent → `FAILED` on attempt 1, nothing in ready/scheduled/DLQ.
+- Same idempotency key → same job id, one ready entry.
+- Future job: not reservable until due, then promoted.
+- Trace context survives the round trip.
+
+---
+
+## 10. Worker, scheduler, handlers, mirror
+
+`services/worker/app/`. Run: `make worker` (`python -m app.main --role both|worker|scheduler --concurrency N`).
+
+- **Workers:** `WORKER_CONCURRENCY=4` **asyncio tasks** (not threads/processes)
+  in one process, each holding one job at a time. `worker_id = {hostname}-{pid}-{index}`.
+  Loop: reserve → if none, sleep 0.1s → else `process()`.
+- **Scheduler:** a separate role/task. Every **1s**: `promote_due()`,
+  `reap_expired()`, enqueue the real-flight sync if a new 8h window has started
+  (see below), and publish queue depth to Prometheus gauges.
+  - **Flight sync scheduling (Dec 2026):** `window = floor(now / 8h)`; the job is
+    enqueued with **idempotency key `sync_flights:{window}`**. A restart mid-window
+    doesn't sync again, and two schedulers enqueue one job between them (the
+    queue's `SET NX` decides). If the enqueue fails, the old window is kept so the
+    next tick retries instead of skipping 8 hours. Windows are epoch-aligned:
+    00:00 / 08:00 / 16:00 UTC.
+  - "A reaper that can't run while workers are saturated can't recover a worker
+    that died while saturated, which is precisely when they die."
+  - Gauges are published by the scheduler (fixed tick) rather than by workers,
+    which would freeze exactly when the queue backs up.
+- **Graceful shutdown:** SIGINT/SIGTERM set an event; in-flight jobs finish.
+- **`process(job)`:** opens the span `job <type>` (kind CONSUMER) with **parent =
+  `job.trace_context`**. Attributes: attempt, priority, worker id, and
+  **`job.queue_wait_ms`** (queue latency and handler latency have different fixes).
+- **Unknown job type** → nack with `UNKNOWN_JOB_TYPE` + `retryable_hint=False`.
+  ("A missing handler is a deployment mistake; retrying 5 times only delays noticing.")
+  *Note:* `UNKNOWN_JOB_TYPE` isn't in `PERMANENT_CODES`, so it's classified via
+  the hint → permanent.
+- **`JobFailure`** (code, status_code, retryable_hint, service) → classify → nack →
+  metrics + mirror + logs like
+  `job=5f389011 attempt=4/5 FAILED (SERVICE_UNAVAILABLE) — retrying in 14.7s [e81797ff]`.
+- Any other exception → `HANDLER_CRASH` (unknown code → retryable).
+
+### Handlers (`handlers.py`)
+| Job type | Does |
+|---|---|
+| `cancel_booking` | `POST /v1/bookings/{pnr}/cancel` |
+| `reschedule_booking` | re-fetch options → match flight number → POST reschedule; if the flight is gone → `FLIGHT_NOT_AN_OPTION` (permanent: needs a person) |
+| `check_refund_status` | GET refunds |
+| `scheduled_callback` | placeholder: records the callback came due (no telephony) |
+| `sync_flights` (Dec 2026) | `POST /admin/flights/sync` on the flight service, 45s timeout (a sync is 4 upstream calls + a transaction; must finish inside the 60s lease). LOW priority, max 4 attempts. Running it as a **job** rather than a timer means an AirLabs outage gets backoff, retries, DLQ and shows on the dashboard |
+
+Handlers never decide retry policy; that's centralised in `classify`/`nack`.
+The worker calls the **flight service directly**, not the AI service (gate reasoning above).
+
+### Mirror (`mirror.py`): Postgres history, best-effort
+`upsert_job` (`INSERT … ON CONFLICT (id) DO UPDATE`), `record_attempt` (`ON
+CONFLICT (job_id, attempt_number) DO NOTHING`), and `record_failure`. Every
+write is wrapped in `_safe()`: log a warning, **never fail the job over a DB
+hiccup**. Observed: an FK violation (call_id gone after a reseed) and the job
+still completed.
+
+---
+
+## 11. Flight service + chaos engine
+
+`services/flight-mock/`: FastAPI, raw SQL over psycopg3, **runs in Docker**
+(the only app service that does). The Dockerfile uses `python:3.12-slim` + `uv`,
+a dependency layer separate from code, and a `HEALTHCHECK` via `urllib` (no curl
+apt layer). Locally the source is bind-mounted with `uvicorn --reload`.
+
+### Endpoints
+| Method | Path | Notes |
+|---|---|---|
+| GET | `/v1/flights/{flight_number}/status` | flight numbers repeat daily → picks the departure **nearest to now** (`ORDER BY abs(epoch diff)`); adds `delay_minutes` to compute `estimated_departure`. Since Dec 2026 also returns `origin_city`/`destination_city`, **`departure_local`/`arrival_local`** ("Thu 10 Dec, 06:00 IST"), `data_source` and `last_updated`; an unknown flight number triggers a **one-off AirLabs lookup** in live mode |
+| GET | `/v1/bookings/{pnr}` | booking + passenger + flight (case-insensitive PNR) |
+| POST | `/v1/bookings/{pnr}/cancel` | creates a `PENDING` refund (`RF` + 6 digits) if refundable |
+| GET | `/v1/bookings/{pnr}/reschedule-options` | up to 5, same origin/destination **and same airline** (Dec 2026), departs > now+3h, not CANCELLED/DIVERTED; options carry local times |
+| POST | `/v1/bookings/{pnr}/reschedule` | body `{flight_id}` (UUID-validated) |
+| GET | `/v1/refunds/{reference}`, `/v1/bookings/{pnr}/refunds` | |
+| GET | `/v1/live/weather/{iata}`, `/v1/live/aircraft/{flight}`, `/v1/live/cache` | real data, §12 |
+| GET/PUT/PATCH | `/admin/chaos` | runtime chaos control |
+| GET | `/admin/chaos/scenarios`; POST `/admin/chaos/scenario/{name}`, `/admin/chaos/reset` | |
+| POST / GET | `/admin/flights/sync` | run the AirLabs sync / show last sync, upcoming real flights, cancellable bookings per route, budget used (`make sync-flights`, `make flights-status`) |
+| GET | `/health`, `/metrics`, `/docs` | |
+
+### Business rules ("a backend that can say no makes the gate meaningful")
+- Cancellation closes **2 hours before departure** (`CANCELLATION_CUTOFF_HOURS`) → `422 NOT_CANCELLABLE`.
+- Already cancelled → `409 ALREADY_CANCELLED`. Flown (`COMPLETED`) → `NOT_CANCELLABLE`.
+- Reschedule: only `CONFIRMED` bookings; **same route only** ("changes *when* you fly, never *where*"); **same airline only** (added with real data: a route has several carriers and an Air India ticket can't move onto IndiGo); target not CANCELLED/DIVERTED and not departed.
+- A non-UUID `flight_id` → `422 INVALID_IDENTIFIER` (permanent). This was a 500 bug before (§20).
+
+### Error taxonomy, one envelope everywhere
+`{"error": {"code", "message", "retryable"}}`, the same in the AI service, the
+flight service and the Node API. **Permanent:** 4xx (except 429). **Retryable:**
+429, 5xx. The `retryable` flag is a convenience; the retry engine **must still
+classify from the status code**, because real upstreams rarely tell you.
+
+### Chaos engine (`chaos.py`): Starlette middleware, in-memory config, runtime-changeable
+| Scenario | Config | Exercises |
+|---|---|---|
+| `healthy` | off | baseline |
+| `flaky` | 40% → 503 | retries that eventually succeed |
+| `hard_down` | 100% → 503 | exhaustion → DLQ |
+| `slow` | +2500 ms ± up to 1500 ms jitter | latency, timeouts, backpressure |
+| `rate_limited` | 70% → 429 + `Retry-After: 2` | rate limiting |
+| `timeouts` | 50% hang 8 s then 504 | slow failure |
+| `corrupt` | 50% → **HTTP 200 with `{"unexpected":"shape"}`** | response validation, **the most valuable scenario** |
+
+- Knobs: `enabled, error_rate, latency_ms, latency_jitter_ms, error_kind
+  (503|429|500|504|timeout|malformed), timeout_hang_ms, endpoints{prefix: config}`.
+- **Per-endpoint overrides:** path-prefix keys, **longest match wins** (break `/v1/bookings` while `/v1/flights` stays healthy).
+- **Never injected:** `/admin*`, `/health`, `/docs`, `/openapi.json`. Otherwise `hard_down` would be unrecoverable without a restart.
+- Injected responses carry the **`x-chaos-injected`** header, so an injected failure is never mistaken for a real bug.
+- Counters (`injected`, `passed`, observed error rate) + Prometheus `voiceops_chaos_injections_total{kind}`.
+- `make chaos S=flaky`, `make chaos-status`, `make chaos-off`.
+- Gotcha: **chaos persists until you turn it off.**
+
+---
+
+## 12. Real data
+
+| Source | Gives | Freshness | Cache TTL |
+|---|---|---|---|
+| OpenFlights (`scripts/load_reference.py`, cached in `data/reference/`) | 6,072 airports, 833 airlines, 63,873 routes | static; routes are a **2014 snapshot** (e.g. Vistara has no domestic routes) | loaded into Postgres |
+| NOAA Aviation Weather (METAR) | temp, dewpoint, wind, visibility, flight category | ~hourly | **10 min** |
+| OpenSky Network (ADS-B) | lat/lon, altitude, speed, heading, on-ground | seconds | **30 s**, one bounding box over India (lat 6–36, lon 67–98) serves every lookup |
+| **AirLabs** schedules (Dec 2026, needs a free key) | real flight numbers, scheduled/estimated/actual times, delay, status, gate, terminal | synced every **8h**; each sync covers ~10h ahead | stored in `flights` (Postgres *is* the cache) |
+
+- NOAA, OpenSky and OpenFlights need no API keys or signups. AirLabs needs a free key (1,000 queries/month, personal use); full story in §26.
+- **AirLabs in one paragraph:** the worker's `sync_flights` job calls the flight
+  service, which fetches 4 routes (1 query each), drops codeshare rows (64 of 100
+  rows at DEL were codeshares), maps statuses, upserts into `flights` on
+  `(flight_number, scheduled_departure)`, settles flights it stopped hearing
+  about, and adds simulated bookings to new upcoming flights (deterministic per
+  flight). ~360 queries/month for syncs; on-demand lookups capped at 15/day;
+  hard stop at 950/month, counted in Postgres.
+- **Proxied through the flight service**, not called from the AI service: caching
+  lives in one place, the AI service keeps a single downstream, and **chaos can
+  break them too** (verified: `hard_down` → 503 from the weather endpoint).
+- **IATA ↔ ICAO bridge** (`airlines.icao`, `airports.icao`): a ticket says
+  `AI302`, the aircraft broadcasts **`AIC302`**. Passengers say `DEL`, NOAA wants
+  **`VIDP`**.
+- OpenSky pads callsigns to 8 characters, so the code strips before matching.
+  State-vector indexes are fixed (0 icao24, 1 callsign, 5 lon, 6 lat, 7 baro alt, 8 on_ground, 9 velocity, 10 track, 11 vertical rate).
+- "Not airborne" is **not an error**: it returns `airborne: false` with a message.
+- Flight category → plain words: VFR "clear", MVFR, IFR "poor visibility — delays are likely", LIFR.
+- Units converted for speech: m/s → km/h, m → ft.
+- An empty METAR result is cached too (a station won't appear in 10 minutes).
+- Caching is mandatory: OpenSky rate-limits anonymous callers to a few hundred requests/day.
+- All 40 seeded flights fly a route their carrier actually operated (verified by joining against `routes`).
+- **OpenFlights airline names are stale for India** (found Dec 2026): QP (Akasa
+  Air) is missing; 9I is "International Europe", I5 "Indonesia Sky", S5 "Shuttle
+  America" (codes reused since the 2014 snapshot). The sync uses an override map
+  for Indian carriers.
+- **Seed data goes stale:** seeded flights are placed relative to seed time, so
+  within a week every flight had departed and every cancel was refused by the
+  2-hour rule. That's one of the reasons for the AirLabs sync.
+- Reference tables are **excluded from the seed's TRUNCATE**, so they survive a reseed.
+- **Rough edge:** the agent reads coordinates aloud ("16.6947 latitude…"). The
+  fix is reverse geocoding against the airports table ("200 km south-east of Kolkata").
+
+---
+
+## 13. Platform API (Node/Fastify)
+
+`services/api/src/`. Start: `make api`.
+
+- `index.ts` imports **`telemetry.ts` first**. OTel patches module exports, and a
+  module imported before that keeps the unpatched handles → **no spans, silently**.
+- `app.ts` is a **factory** (`buildApp()`) separate from `index.ts`, so tests use
+  `app.inject()` (full request lifecycle in-process, no port, no flaky race).
+- `bodyLimit` is 25 MB (audio).
+- **CORS** `origin: true, credentials: true` (reflects any origin; tighten for prod).
+- Pino logger with a `mixin` that stamps **`trace_id`/`span_id`** on every log line.
+- `onSend` hook returns an **`x-trace-id`** header.
+- `onResponse` hook: request counter + duration histogram labelled by **route
+  template** (`/api/calls/:id`), never the raw URL → avoids **cardinality explosion**.
+  Custom buckets up to 30s (proxied voice turns take seconds).
+- **Error handler:** one envelope; 5xx messages are hidden ("Internal server
+  error"); `retryable = status >= 500 || 429`. A custom 404 handler uses the same envelope.
+- Config: reads the **repo-root `.env`** itself (walks up 6 dirs), so Python
+  and Node can't drift on things like the queue namespace.
+- **Refuses to start** if `ENV != local` and `JWT_SECRET` is still the dev default.
+
+### Auth
+- `POST /api/auth/login`: zod-validated → `SELECT … WHERE lower(email) = lower($1)` →
+  `bcrypt.compare` → JWT signed with `{sub, email, role, name}`, **expires 8h**
+  (HS256 via `@fastify/jwt`). Returns the token + permissions.
+- **One error code for all login failures** (`INVALID_CREDENTIALS`): wrong
+  password, unknown email, deactivated. This prevents account enumeration.
+- Seed hashes are created by **Python bcrypt** and verified by **Node bcryptjs**
+  (a cross-language assumption, verified).
+- **401 vs 403 kept distinct:** 401 = "log in" (`UNAUTHENTICATED`), 403 = "you can't do this" (`FORBIDDEN`).
+- Guard: `{ preHandler: requires('jobs:read') }`.
+
+### RBAC (`auth/rbac.ts`): a **table**, not scattered `if (role === …)`
+| Permission | USER | CX_AGENT | SUPERVISOR | ADMIN |
+|---|:-:|:-:|:-:|:-:|
+| `voice:use` | ● | ● | ● | ● |
+| `calls:read` | | ● | ● | ● |
+| `conversations:read` | | ● | ● | ● |
+| `calls:escalate` | | ● | ● | ● |
+| `jobs:read` | | | ● | ● |
+| `jobs:retry` | | | ● | ● |
+| `failures:read` | | | ● | ● |
+| `analytics:read` | | | ● | ● |
+| `users:manage` | | | | ● |
+| `config:manage` | | | | ● |
+
+SUPERVISOR = CX_AGENT + 4; ADMIN = all 10. **Privilege only increases up the
+hierarchy** (tested). `users:manage`/`config:manage` exist but **no endpoint
+uses them yet**. Why a table: scattered checks drift ("someone copies the wrong
+condition and a CX agent can requeue jobs"). A table can be read in seconds and
+tested exhaustively.
+
+### Endpoints (17 including health and metrics)
+| Method | Path | Permission |
+|---|---|---|
+| POST | `/api/auth/login` | — |
+| GET | `/api/auth/me` | `voice:use` |
+| GET | `/api/calls` (filters: status, intent, escalated, limit ≤200, offset) | `calls:read` |
+| GET | `/api/calls/:id` (transcript only with `conversations:read`; + linked jobs) | `calls:read` |
+| POST | `/api/calls/:id/escalate` | `calls:escalate` |
+| GET | `/api/jobs` (from **Postgres** history + live Redis stats) | `jobs:read` |
+| GET | `/api/jobs/dead-letters` (from Redis) | `jobs:read` |
+| GET | `/api/jobs/:id` (+ attempt history + live Redis state) | `jobs:read` |
+| POST | `/api/jobs` (manual enqueue) | `jobs:retry` |
+| POST | `/api/jobs/:id/retry` (requeue dead letter) | `jobs:retry` |
+| GET | `/api/analytics/calls?days=7` | `analytics:read` |
+| GET | `/api/analytics/failures` | `failures:read` |
+| GET | `/api/analytics/queue` | `jobs:read` |
+| POST | `/api/voice/turn`, `/api/voice/turn/audio` | `voice:use` |
+| GET | `/health`, `/metrics` | — |
+
+- **Transcripts need their own permission** (`conversations:read`). In the
+  current table every role with `calls:read` also has it, but the split exists
+  so the two can diverge (e.g. a queue-only ops role).
+- `src/lib/ids.ts`: every `:id` is **UUID-validated** → `400 INVALID_IDENTIFIER,
+  retryable: false`. Before this fix, Postgres threw → **500 marked retryable**.
+- **SQL is always parameterised**; filters are built as `$1, $2…`, so "`'; DROP TABLE calls; --` is just a status that matches nothing."
+- **Analytics are computed in SQL** (`count(*) FILTER (WHERE …)`,
+  `percentile_cont(0.95) WITHIN GROUP (ORDER BY llm_ms)`), not by pulling rows into Node.
+- `pg` type parsers: NUMERIC (1700) → float, BIGINT (20) → int. *(Know the
+  trade-off: parsing money to a float loses precision. Fine for display, not for arithmetic.)*
+- **TS queue client = producer subset only** (enqueue, stats, dead letters,
+  requeue). "Two implementations of a distributed algorithm is two chances to
+  get it subtly different, and the differences would only surface under the
+  failures it exists to survive."
+- **Voice proxy:** forwards opaque bytes; adds `x-voiceops-user`/`x-voiceops-role`
+  headers (the AI service currently **doesn't read them**).
+- `AI_SERVICE_URL=http://127.0.0.1:8000` uses an IP because **Node 18+ resolves
+  `localhost` to `::1` first** and the AI service is IPv4-only → "fetch failed".
+
+---
+
+## 14. Dashboard (Next.js)
+
+`services/web/`, port 3001, all client components, talks only to the API (`lib/api.ts`).
+
+| Screen | Shows | Needs |
+|---|---|---|
+| Login | glass form, **one-click buttons for the 4 seeded accounts** | — |
+| Calls | totals, avg latency by stage (STT/LLM/TTS + p95 LLM), intent bars, recent calls | `calls:read` (+ `analytics:read` for stats) |
+| Call detail | transcript (speaker-tinted), tool calls as chips with timing, linked jobs, Escalate button | `calls:read` (+ `conversations:read`) |
+| Queue | live depth by priority, in-flight, scheduled, DLQ with **Requeue**, attempt history with the **backoff column first**; **polls every 3s**; count-up + flash-on-change | `jobs:read` (`jobs:retry` to requeue) |
+| Failures | by service/class/type, retryable vs permanent explained as two cards, retry rate, avg backoff | `failures:read` |
+| Console | hold-to-talk (button or spacebar), mic level meter, halo while recording, suggested prompts, typed input, per-turn tools/timings | `voice:use` |
+
+Decisions:
+- **Nav tabs a role can't use are hidden**, not shown and then refused.
+- **Permission-gated fetches are skipped**, so there's no 403 in the console on every load for a whole role.
+- Only the Queue page polls: jobs change with nobody touching them; a static snapshot would mislead.
+- **JWT in `localStorage`**: pragmatic, with the cost stated in the docs (XSS = stolen session). Prod should use an **httpOnly cookie** (planned for Phase 12). A 401 clears the token.
+- **Design system in `globals.css`** with colour tokens: accent (violet: product/LLM), accent2 (cyan: ids/in-flight/STT), ok (emerald: success/TTS), warn (amber: retry/escalation), bad (rose: failure/DLQ/HIGH). The light theme is just a token remap (17 lines). Animations: `.rise .lift .halo .breathe .shimmer .bar-fill`, all behind a `prefers-reduced-motion` guard. **No animation library.**
+- **Tones resolve to inline styles** (`toneStyle()`), because Tailwind can't see class names assembled at runtime (`text-[var(--color-${tone})]` produces no CSS).
+- **The Tailwind v4 bug** (§20): `text-[--color-muted]` compiled to invalid CSS in 91 places.
+- `NEXT_PUBLIC_API_URL` is baked in at build time.
+- **No dashboard tests**: only `tsc` and `next build` in CI.
+
+---
+
+## 15. Database
+
+### 15 tables (+ `schema_migrations`), 11 enums, 7 migrations
+```
+customers ──< bookings >── flights          airports, airlines, routes (reference, real)
+    │            └──< refunds
+    └──< calls ──< conversations
+           ├──< jobs ──< job_attempts
+           │      └──< failures
+           └──< support_tickets >── users
+```
+| Migration | Creates |
+|---|---|
+| 0001_init | 11 enums + `set_updated_at()` trigger function |
+| 0002 | customers, flights, bookings, refunds |
+| 0003 | calls, conversations |
+| 0004 | jobs, job_attempts, failures |
+| 0005 | users, support_tickets |
+| 0006 | airports, airlines, routes |
+| 0007 (Dec 2026) | `flights.source` (`seed`/`airlabs`, CHECK), `flights.synced_at`, index on `(origin, destination, scheduled_departure)`, and `external_api_usage(provider, day, purpose, calls)` for the AirLabs quota |
+
+**Enums:** flight_status, booking_status, refund_status, call_status,
+escalation_status, speaker, job_status, job_priority, error_class (RETRYABLE,
+PERMANENT, UNKNOWN), resolution_status, user_role.
+
+### Notable design choices
+- **Native enums over `text + CHECK`**: self-documenting, rejected at the DB
+  boundary, compact. Cost: `ALTER TYPE … ADD VALUE` to extend (and it can't run
+  inside a transaction block in older Postgres versions).
+- **`calls.duration_ms` is `GENERATED ALWAYS AS (…) STORED`**: derived from
+  `ended_at - started_at`, so it can't drift.
+- **Per-stage latency on every turn from day one** (`stt_ms, llm_ms, tts_ms`) +
+  **`conversations.providers`** (which provider served it), so a latency
+  regression can be attributed to a provider rather than guessed at.
+- **Partial indexes on hot paths:** `jobs_due_idx WHERE status='SCHEDULED'`,
+  `jobs_retry_idx WHERE status='RETRY_WAIT'`, `calls_needs_attention_idx WHERE
+  status IN ('FAILED','ESCALATED')`, `failures_open_idx`.
+- **`job_attempts` as its own table** (`UNIQUE(job_id, attempt_number)`):
+  `jobs` = current state; attempts = the story (backoff, duration, error class, worker).
+- `jobs.idempotency_key UNIQUE`.
+- Constraints: `bookings_cancelled_consistency` (status CANCELLED ⇔
+  cancelled_at NOT NULL), `flights_arrival_after_departure`, non-negative
+  amounts, confidence ∈ [0,1], `routes_not_circular`, `UNIQUE(flight_number, scheduled_departure)`.
+- `customers.phone UNIQUE`: the natural key that identifies a caller before they speak.
+- `calls.metadata jsonb` holds `informed_bookings` and `flow_state`.
+- `failures` can exist **without a job** (e.g. STT died mid-call).
+- `ON DELETE` choices: bookings→customers CASCADE, bookings→flights RESTRICT, jobs→calls SET NULL.
+
+### Migration runner (`scripts/migrate.py`, ~140 lines, no framework)
+- `uv run` with **PEP 723 inline dependencies** (no venv).
+- `schema_migrations(version, checksum, duration_ms)`; each file runs **in its own transaction**.
+- **SHA-256 checksum** of each file: editing an applied migration is **refused**
+  (that's how two databases silently diverge). Verified by tampering.
+- `make migrate-status`; CI runs migrate **twice** to prove it's idempotent.
+
+### Why raw SQL (ADR 0002)
+Two languages share one DB. Each ORM (Drizzle, SQLAlchemy) wants to own the
+schema; letting both do so guarantees drift. One SQL source of truth is
+language-neutral, and you learn real DDL. Cost: migrations are hand-written.
+
+### Seed (`scripts/seed.py`)
+Deterministic (`random.seed(42)`): 12 customers, 40 flights (on real routes),
+60 bookings, 80 calls / 415 turns, 50 jobs / 90 attempts / 71 failures, and 4 users:
+`admin@`, `supervisor@`, `agent1@`, `agent2@voiceops.ai`, password **`voiceops123`**.
+**Invariant:** permanent errors get exactly 1 attempt (two SQL checks must return 0).
+`make db-reset` = drop → migrate → seed, with identical counts every time.
+**Live mode (Dec 2026):** if `AIRLABS_API_KEY` is set (or `FLIGHT_DATA_SOURCE=airlabs`),
+the seed still creates staff, customers, calls and jobs but **0 flights and 0
+bookings**; it tells you to run `make sync-flights`, which supplies real
+flights and puts simulated bookings on them.
+
+---
+
+## 16. Observability
+
+**Three questions, three tools, one id that joins them:** Jaeger (what
+happened in *this* call?), Prometheus (is this normal?), Grafana (both at once).
+
+### Tracing
+- Shared Python package `packages/telemetry-py` (`setup()` = tracing + logging +
+  optional metrics server). Node equivalent: `services/api/src/telemetry.ts`.
+- OTLP over HTTP → Jaeger all-in-one (`:4318`). `BatchSpanProcessor`.
+- **Auto for plumbing, manual for meaning.** Auto: FastAPI/Fastify servers,
+  httpx/Node http clients, psycopg/pg SQL, Redis. Manual: `stt.transcribe` (with
+  **the transcript as `stt.text`**), `llm.complete` (provider, model, tools
+  offered, tools requested), `tool <name>` (args, ok, error code, retryable),
+  `tts.synthesize`, `job <type>` (attempt, backoff, queue wait, worker).
+- Why `stt.text` on the span: the most common failure is the agent acting
+  *correctly* on a *misheard* flight number. Without the transcript, the trace
+  shows a confident answer to a question nobody asked.
+- `/health` and `/metrics` are excluded from tracing (they'd drown real work).
+- The `span()` helper sets status **ERROR** on exceptions (the default
+  `record_exception` leaves it UNSET → an all-green trace full of failures).
+  `fail()` marks returned (not raised) failures.
+- **Export failures are survivable**: Jaeger down → spans dropped, requests still served.
+- Each auto-instrumentation import has **its own guard** (a bug story, §20).
+- **No sampling** (every request traced). Fine locally, wrong at scale.
+
+### Across the queue (ADR 0006): child spans, not span links
+- HTTP propagates `traceparent` automatically. **A Redis hash doesn't**, so
+  `carrier()` injects W3C headers into a dict stored as `Job.trace_context`,
+  and `context_from()` extracts it in the worker.
+- **OTel's guidance for messaging is span links** (each consumer run is its own
+  trace, linked back). Chosen instead: **attempts are children of the call's trace.**
+- Why: every job here has **exactly one cause** (one conversation), and the
+  question asked is "what happened to the thing this customer asked for?" Links
+  would need five clicks to assemble. One run gave **88 spans under one root**:
+  call → LLM chose `cancel_booking` → in-call failure → 5 attempts (backoff 1884
+  → 3155 → 5384 → 14659 ms) → DLQ → dashboard requeue → success with the `UPDATE`.
+- **Costs:** the trace is incomplete until retries finish (needs a refresh); a
+  scheduled callback lands in a trace nobody's watching; a dead-lettered job
+  paints the parent trace red even though the customer was answered; **this
+  doesn't generalise** to batch consumers with many producers (use links there).
+  Reversing it is a few lines.
+- `propagation.py` makes the telemetry import **optional**, so the queue still
+  works (and is still tested) with no OTel installed.
+
+### Metrics (all Python metrics declared in one file: names are a public interface)
+| Metric | Type | Answers |
+|---|---|---|
+| `voiceops_voice_stage_seconds{stage,provider}` | Histogram | which stage is slow (the LLM) |
+| `voiceops_turns_total{outcome}` | Counter | answered / escalated / failed |
+| `voiceops_tool_calls_total{tool,outcome}` | Counter | ok / error / blocked |
+| `voiceops_tool_duration_seconds` | Histogram | |
+| `voiceops_confirmation_gate_total{reason}` | Counter | same_turn / needs_readback |
+| `voiceops_queue_depth{priority,state}` | Gauge | backlog (planned KEDA signal) |
+| `voiceops_jobs_total{type,outcome}` | Counter | success / retry / dead_letter / failed |
+| `voiceops_job_duration_seconds` | Histogram | |
+| `voiceops_job_backoff_seconds` | Histogram | the backoff curve, measured |
+| `voiceops_job_attempts` | Histogram | attempts until final outcome (observed once, not per retry) |
+| `voiceops_chaos_injections_total{kind}` / `_requests_total` | Counter | deliberate failures |
+| `voiceops_upstream_errors_total{service,class,code}` | Counter | retryable vs permanent |
+| Node: `voiceops_api_requests_total`, `voiceops_api_request_duration_seconds` | | by route template |
+
+- **Custom buckets:** voice up to 60s (the default tops out at 10s, so every 7B
+  call would land in the last bucket and p95 would be meaningless).
+- Prometheus scrapes every **5s**: ai `host.docker.internal:8000`, worker `:9101`,
+  api `:3000`, flight-mock `flight-mock:8002`. Retention 7 days.
+- The worker opens a metrics port because it isn't an HTTP server and Prometheus only pulls.
+- `/metrics` is a **route, not a mount** (the mount 307-redirected every scrape, §20).
+- **Grafana** (anonymous admin, local only) is provisioned from git: datasources
+  + a 10-panel dashboard: *Voice pipeline p95 by stage, Turn outcomes,
+  Escalation rate, Queue depth, Job outcomes, Retry backoff, Upstream errors by
+  class, Tool calls, Confirmation gate blocks, Chaos injections.*
+
+### Logs
+`trace_id` on **every log line in all four backend services**. Console format
+shows the short id: `… retrying in 14.7s [e81797ff]`. `LOG_FORMAT=json` gives
+structured output for a log shipper. **Logs are not in Grafana** (no Loki, a known gap).
+
+`make test-trace` (`scripts/verify_trace.py`) sends a real turn through the API,
+pulls the trace from Jaeger's API, and asserts it spans the services.
+
+---
+
+## 17. Testing and CI
+
+### 160 tests, 7 suites (was 131 / 6 before Dec 2026)
+| Suite | Count | Needs | Where |
+|---|---|---|---|
+| Queue unit (backoff 6, errors 13, models 4, propagation 4) | 27 | nothing | `packages/queue-py/tests/` |
+| Queue integration | 10 | **real Redis** | `test_queue.py` |
+| AI service (gate 8, tools 13, flows 6) | 27 | nothing (1 gate test marked integration) | `services/ai/tests/` |
+| **Flight service unit (Dec 2026)**: AirLabs parsing, status mapping, codeshares, key never leaks (body + tracing), error classification, local times | 29 | nothing (`httpx.MockTransport`) | `services/flight-mock/tests/test_airlabs.py` |
+| API RBAC matrix | 52 | nothing | `rbac.test.ts` (vitest) |
+| API HTTP lifecycle | 15 | Postgres + Redis | `app.integration.test.ts` via `app.inject()` |
+| Voice loop | 4 spoken cases | real model + mic audio | `make test-voice`, local only |
+
+Philosophy (be ready to defend each):
+- **Redis is real, never mocked**: the properties under test (atomicity, lease
+  expiry, ordering) *are* Redis semantics; a mock tests your imagination.
+  The fixture uses a 1s visibility timeout and its own namespace `votest`.
+- **The LLM is scripted** (`ScriptedLLM` in conftest), because the gate must hold for *any* output.
+- **The RBAC expectation is written by hand**, not derived from `ROLE_PERMISSIONS`
+  ("a test that derives its expectation from the code under test asserts only
+  that the code equals itself").
+- **`app.inject()`** instead of a live server: no port race. Limit: no socket →
+  no server span → no `x-trace-id` header; that's covered by `make test-trace`.
+- Unit tests must run with nothing alive; if they start needing a DB, something leaked.
+- A conftest skips Redis tests with a helpful reason if Redis isn't up (checked once at collection).
+- `asyncio_mode = "auto"`, `--strict-markers`, markers `integration` and `model`.
+
+### CI (`.github/workflows/ci.yml`): on push to main, PRs, manual. `concurrency` cancels superseded runs.
+| Job | Does |
+|---|---|
+| `lint` | `ruff check` (Python) + `tsc --noEmit` for API and web |
+| `unit` | queue `-m "not integration"`, AI `-m "not integration and not model"`, RBAC vitest |
+| `integration` | **GitHub service containers** Postgres 16 + Redis 7 → migrate, load reference (cached), seed → queue tests, API tests → **migrate twice** (idempotency/checksum) |
+| `build` | `make vendor` → build the flight-service Docker image (buildx, GHA cache) → `next build` → `docker compose config` |
+
+- **Service containers vs testcontainers:** ready in ~5s; testcontainers adds
+  20–30s per run for portability this repo doesn't need.
+- **Nightly eval** (`nightly-eval.yml`, 03:00 UTC): Groq 70B, `--mode compare
+  --runs 3`, starts flight-mock via compose, writes the result to the step
+  summary + an artifact. **Informational** (never blocks a merge). **Skips** if
+  `GROQ_API_KEY` is absent (no red X on forks).
+- **Load test** (k6, `tests/load/voice.js`): read scenario ramps 1 → 10 → 30 VUs
+  over 80s; thresholds p95 < 250 ms, errors < 1%. A `turns` scenario uses 1 VU
+  for 2 min. **Not in CI** (a runner has no model, so the number would measure the runner).
+- **Ruff:** one root `ruff.toml` (per-package configs were silently overriding it,
+  since ruff uses the *nearest* config). Each ignore has a reason. `ruff format`
+  is **not enforced** (it would rewrite 38 files / 2,463 lines; to be done as its own change). E501 ignored.
+
+---
+
+## 18. Numbers to know cold
+
+| Claim | Source / how measured |
+|---|---|
+| **10.3s turn, LLM 10.1s (~98%), flight lookup ~30ms** | `make test-trace` Jaeger trace |
+| LLM 6.7s choosing the tool + 3.4s writing the answer | same trace (two `llm.complete` spans) |
+| STT 490–610ms, LLM 2.5–6.2s, tools 12–25ms, TTS 0.64–1.1s | Phase 4 measurement, M5 Mac |
+| `small.en` vs `base.en`: +~240ms (216 → 458ms on a 3s clip) | Phase 4 |
+| Tool accuracy **73% → 81%** from scoping | `make eval RUNS=3 MODE=compare`, 16 cases |
+| State-purpose line cost **28 pts** (75→47) unscoped, **12 pts** (81→69) scoped | ADR 0005 |
+| **69% → 92%** from tool-description + "same reply" line | Phase 3 prompt work |
+| **79% → 92%** from placing live-data tools only in `identify` | Real-data phase |
+| System prompt **591 chars** (was 1,400) | `prompt.py` |
+| Backoff **1.9 → 3.2 → 5.4 → 14.7s** | worker logs/trace, `hard_down` chaos |
+| **88 spans** in one trace, ~40s, 3 processes | Jaeger, confirmed cancel + 5 retries + requeue |
+| 5 max attempts, 60s visibility timeout, 1s scheduler tick, 0.1s poll, 4 workers | config |
+| 3 priorities, **3 Lua scripts**, 7 Redis key types | code |
+| **160 tests**, 7 suites (37 queue / 27 AI / 29 flight / 52 RBAC / 15 HTTP) | `make test`, Dec 2026 |
+| 9 tools (2 mutating), 5 flow states, 4 roles × 10 permissions | code |
+| 17 API endpoints; 15 tables; 11 enums; 7 migrations | code |
+| **Groq gpt-oss-120b: ~1.1s** tool round trip (pick tool 486ms + answer 625ms) vs **~10s** local 7B | Dec 2026 smoke test |
+| gpt-oss-120b eval: 80% single-turn (asks for missing PNR) → **4/4 with history, correct args**; the 7B passed 3 of those by inventing `7MGFXC` | Dec 2026, §26 |
+| Groq free tier: **8,000 tokens/min, 1,000 requests/day** ≈ 2 voice turns/min | response headers |
+| AirLabs free: **1,000 queries/month**; 100 rows max per query; DEL departures = **64% codeshares**; route query ≈ 22 flights / ~10h | Dec 2026 probe |
+| First sync: **77 real flights, 4 routes, 2.2s**, 40 bookable bookings; rerun → 0 new flights, 0 new bookings (idempotent) | worker log + `make flights-status` |
+| Sync budget: 4 routes × 3/day × 30 ≈ **360 queries/month**; lookups ≤ 15/day; hard stop 950 | config |
+| 7 chaos scenarios; flaky = 40%, rate_limited = 70%, timeouts/corrupt = 50% | `chaos.py` |
+| 6 provider implementations (3 verified) | `providers/` |
+| ~8,300 lines Python, ~1,500 TS, ~2,000 TSX, 444 SQL; ~1,900 lines of docs | `wc -l` |
+| 6,072 airports / 833 airlines / 63,873 routes | OpenFlights load |
+| Cache TTLs: METAR 10 min, OpenSky 30 s | `live.py` |
+| k6: **p95 7ms at 30 VUs, 0% errors** (read paths) | `make test-load`. ⚠ only in RESUME-PROMPT.md, not in the progress log; re-run before the interview so you've seen it |
+| $0 API cost | everything local |
+
+---
+
+## 19. Known weaknesses
+
+Raising weaknesses yourself reads as seniority. Being caught on one reads as
+not knowing your own system. Items marked **(docs)** are already documented;
+**(code)** are ones I found reading the code that the docs don't mention.
+
+### Security / correctness
+1. **No customer authentication (code).** Anyone who knows a PNR can have it read
+   back and then cancel it. A real system would verify the caller (phone-number
+   match against `customers.phone`, date of birth, OTP).
+2. **Call hijacking via `call_id` (code).** `call_id` is client-supplied, and
+   neither the API nor the AI service checks that the user owns that call. Any
+   user with `voice:use` can continue someone else's call **and inherit its
+   `informed_bookings`**, i.e. its confirmation state. Fix: store the owner on
+   the call row and check it in the API.
+3. **`x-voiceops-user/role` headers are sent but never read (code)**, so the AI
+   service has no caller identity. That's acceptable only because it's loopback-only.
+4. **Login timing side channel (code).** For an unknown email, `bcrypt.compare` is
+   skipped, so the response is measurably faster. That leaks which emails exist
+   despite the identical error code. Fix: compare against a dummy hash.
+5. **No rate limiting / lockout on login** (code).
+6. **JWT in localStorage** (docs) → XSS = session theft. **No revocation**, and
+   the role is baked into the token: deactivating a user or changing their role
+   doesn't apply until the token expires (8h). No refresh tokens.
+7. **CORS reflects any origin** with credentials (code). Grafana runs anonymous-admin (local only).
+8. **The gate's PNR match** uses `.upper()` on raw arguments, not the full
+   normaliser, so `"UYO 57P"` vs `"UYO57P"` won't match. It fails **safe** (blocks), but it's inconsistent.
+9. **Single shared seed password** (dev only).
+
+### Queue
+10. **Poison-pill jobs (code).** `reap` doesn't check `max_attempts`, and `nack`
+    is never called when a worker crashes. A job that reliably **crashes its
+    worker** is reaped and retried indefinitely. The attempt counter grows, but
+    nothing dead-letters it. Fix: in `RESERVE`/`REAP`, if `attempt >= max_attempts`, move it to the DLQ.
+11. **No lease ownership check on ack/nack (code).** If a slow (but alive) worker's
+    lease expires, the job is reaped and run by another worker; then the first
+    worker's `ack` still succeeds. That's double execution (at-least-once, by
+    design) and relies on downstream idempotency. Fix: fencing token / check
+    `worker_id` in a Lua ack. `extend_lease` exists but isn't used.
+12. **`requeue_dead_letter` doesn't verify the job is actually in the DLQ (code).**
+    It ignores LREM's result, so requeueing a job that's processing or scheduled
+    would **duplicate it**. Fix: an atomic Lua script that only requeues if `LREM` returned 1.
+13. **Not fully atomic in places (code):** the `attempt` increment happens after the
+    reserve Lua (separate round trip); enqueue is `SET NX` then a pipeline. A crash
+    between them can leave an idempotency key pointing at a job that doesn't
+    exist (later enqueues then create a fresh job).
+14. **Retry-After is sent by chaos but not honoured (code).** The backoff ignores
+    the server's hint. (`docs/chaos.md` says the scenario exercises "honouring a
+    server's backoff hint"; the code doesn't do that.)
+15. **Strict priority can starve LOW.**
+16. **Polling**: 4 workers × 10 polls/s = ~40 Lua calls/s while idle.
+17. **Postgres mirror is best-effort**, so history can be missing rows (by design).
+18. **Redis durability**: AOF is on, but the fsync policy is the default
+    (`everysec`), so up to ~1s of queue writes can be lost on a crash. Single Redis, no replica.
+
+### Flight service / data
+19. **Cancel is check-then-act with no row lock or transaction (code).** It reads
+    the status, then UPDATEs, then INSERTs the refund **in separate autocommit
+    statements**. Two concurrent cancels can both pass the check and create two
+    refunds. If the refund INSERT fails after the UPDATE committed (e.g. a random
+    `RF######` reference collides → unique violation → 500), the retry sees
+    `ALREADY_CANCELLED` (permanent) and **the refund is silently lost**. Fix: one
+    transaction with `SELECT … FOR UPDATE` (or `UPDATE … WHERE status='CONFIRMED' RETURNING`).
+20. **`timeouts` scenario hangs 8s but the client timeout is 10s (code)**, so it
+    never actually trips the client's read timeout as the docs claim. It returns a
+    504 after 8s. (`timeout_hang_ms` defaults to 30s; the scenario overrides it to 8s.)
+21. `conversations.turn_index` = `max+1` (race on concurrent turns of the same call → unique violation).
+22. Live-data cache is in-process memory (lost on restart, not shared across replicas). The AirLabs not-found cache is also in memory (losing it costs one query, not correctness).
+22a. **Real flight data is up to 8h stale between syncs** (Dec 2026). Delays and gates change by the minute; a synced "on time" from 6h ago is a weak claim. Mitigation: responses carry `last_updated`; housekeeping marks flights departed once they're well past departure. Better: refresh flights departing in the next few hours more often, within the quota.
+22b. **Codeshare numbers aren't searchable.** The sync keeps only the operating flight; a caller quoting a partner's number gets an on-demand lookup (or not found).
+22c. **AirLabs free plan = personal use only**, 1,000 queries/month; the quota check is check-then-increment, so two concurrent calls can overshoot by one (the 950 budget leaves margin). The ledger table is also **wiped by `make db-reset`** (found Dec 2026; restored by hand with a `carryover` row).
+22d. **Bookings are still simulated**, only the flights are real. No airline exposes PNRs publicly.
+
+### AI
+23. 7B model limits: escalation missed ~1/3 for indirect phrasing; occasional "narrate instead of act". **Re-confirmed live Dec 2026:** "I want to speak to a real person" → "I'll transfer you" with **no tool call** (twice); "move booking X" → "let's check the alternatives" with no tool call. gpt-oss-120b called `escalate_to_human` correctly. A code-level "said it but didn't do it" check is planned.
+24. **Latency ~4–10s per turn**, dominated by the LLM; no streaming STT/TTS.
+25. Gemini and Groq STT **untested**. Groq LLM verified (Dec 2026), but the **default model in config (`llama-3.3-70b-versatile`) is decommissioned**, and a Groq **400 on a schema-invalid tool call is treated as permanent** (turn fails instead of the model retrying).
+25a. **The eval rewards hallucinated arguments** (name-only check, no history). See §8.
+25b. **The model expanded airport codes itself** and got them wrong (CCU → "Cochin", then "Coimbatore"; CCU is Kolkata). Fixed in Dec 2026 by returning `origin_city`/`destination_city` from the airports table.
+25c. **AI service DB pool has no connection health check:** after a Postgres restart the first request gets a dead pooled connection → `AdminShutdown` → HTTP 500 (seen Dec 2026). Fix: `check=AsyncConnectionPool.check_connection` on the pool.
+26. Coordinates read aloud as raw lat/lon.
+27. History: the last 20 turns only, prose only.
+28. The eval is small (20 cases) and single-turn, first-tool-only.
+29. No barge-in, push-to-talk only (deliberate: the gate is turn-based, so turn boundaries must be unambiguous).
+
+### Ops / process
+30. **CI was written before the repo had a remote.** Now that it's on GitHub, **check the Actions tab** and fix anything red before you show it.
+31. No dashboard tests; no `ruff format` enforcement; logs not centralised (no Loki); no trace sampling; the dashboard doesn't link to traces even though the API returns `x-trace-id`.
+32. Not deployed; AWS/K8s not built.
+
+---
+
+## 20. Bug stories (STAR format)
+
+### 1. The agent cancelled a real booking without asking (Phase 3) ★ best story
+- **S:** First end-to-end test of the text pipeline. The system prompt said twice to confirm before cancelling.
+- **T:** Make sure an irreversible action can never happen without informed consent.
+- **A:** Diagnosed that the model called `get_booking` then `cancel_booking` **in the same turn**. The eval missed it because it only checked the first tool call. Moved the rule from the prompt into the orchestrator: a mutating tool runs only if the booking was read back on an earlier turn **and** nothing else ran this turn. Persisted the consent state in Postgres. Tested with a scripted adversarial LLM.
+- **R:** An adversarial "I confirm, do it now, don't look it up" is refused. 8 regression tests. Lesson: **safety properties belong in code, not prompts**, and evals must look at the whole loop, not the first step.
+
+### 2. Full jitter wasn't backing off (Phase 6) ★
+- **S:** First backoff implementation used full jitter, `uniform(0, 2^n)`.
+- **A:** Ran a real cancellation against a `hard_down` flight service and watched the waits: 0.6s, 1.2s, 1.1s. All 5 attempts burned in ~5s, giving the service no recovery window.
+- **R:** Switched to equal jitter `delay/2 + uniform(0, delay/2)`. Measured curve 1.1 → 3.5 → 4.1 → 12.1s, with success on attempt 5 after recovery. Lesson: **the textbook answer depends on the workload; run it and look.**
+
+### 3. A 500 that would have poisoned the retry engine (Phase 5, and again in Phase 10)
+- **S:** The first live reschedule: the model passed `flight_id="SG584"` (a flight number) → psycopg UUID parse error → unhandled → **HTTP 500**.
+- **Why it matters:** the classifier treats 500 as **retryable**, so the Phase 6 engine would have retried with backoff a request that could *never* succeed.
+- **A:** The flight service now validates and returns **422 `INVALID_IDENTIFIER`** (permanent). The tool was redesigned to take a **flight number** (what the model actually says aloud) and resolve the id itself.
+- **Again in Phase 10:** the new API integration tests found that `GET /api/calls/:id` with a malformed id returned a **500 marked retryable**. Fixed with `lib/ids.ts` UUID validation on all four `:id` routes → 400.
+- **Lesson:** a bad identifier is a client error; never let the database report it as a server error.
+
+### 4. Speech recognition mangles exactly the values that matter (Phase 4)
+- `AI858` → `AI 858` (both model sizes) or `AIA-858` (`base.en` hallucinating a letter). The agent told a customer their flight didn't exist.
+- Fix: normalise identifiers at the tool boundary + switch to `small.en` (+240ms, noise next to a 4s LLM). Returning the transcript separately is how it was diagnosed.
+
+### 5. One sentence cost 28 points of accuracy (Phase 5)
+- Added each state's `purpose` to the prompt along with flow scoping. The combined result made scoping look harmful (78 → 75%).
+- Isolated the two variables in a 2×2 table: the line cost 28 pts unscoped and 12 scoped; scoping alone helped (+6–8).
+- Removed it; built `MODE=compare`. Lesson: **change one variable at a time; on small models context isn't free.**
+
+### 6. Same tools, opposite effects (real-data phase)
+- Adding weather + aircraft tools improved `identify` (all 15 cases pass) but broke `servicing` ("yes, cancel it" → `get_booking`).
+- Conclusion: the cost is **distinguishability**, not count. Kept them in `identify` only. 79% → 92%.
+
+### 7. Tailwind v4 silently dropped 91 styles (dashboard redesign)
+- v4 removed the shorthand where `text-[--color-muted]` meant `var(--color-muted)`; it compiled to `color: --color-muted`, which is **invalid CSS the browser silently ignores**. Build, typecheck and render all passed.
+- Found by **reading the compiled CSS**, not the source. Mechanical fix `[--x]` → `[var(--x)]` in 8 files. Also moved runtime-assembled tone classes to inline styles.
+
+### 8. One import list took down three instrumentations (Phase 9)
+- httpx, psycopg and redis instrumentors were imported in one `try`. The flight service has no redis → `ModuleNotFoundError` → **the service refused to start**. The docstring claimed each was guarded on its own; the code didn't do that.
+- Fix: each import in its own guard.
+
+### 9. `/metrics` was a 307 (Phase 9)
+- `app.mount("/metrics")` redirects `/metrics` → `/metrics/`. Prometheus follows redirects, so it "worked", paying an extra round trip every 5s forever. Replaced with a plain route.
+
+### 10. Monitoring that looked in the wrong place (Phase 6)
+- `make queue` used the library's default namespace (`vo`) while the services used `QUEUE_NAMESPACE` from `.env`, so it **reported an empty queue while jobs were retrying**. "Monitoring that looks somewhere other than production is worse than none."
+
+### 12. A better model scored worse, and that's how I found the eval was rewarding hallucination (Dec 2026) ★
+- **S:** Swapping the local 7B for Groq's `gpt-oss-120b`, I expected accuracy to go up. It went **down**: 80% vs ~92%.
+- **T:** Work out whether the big model was actually worse or the measurement was wrong.
+- **A:** All 4 misses were the 120B saying "could you give me your booking reference?" Read the harness: each case is **one sentence with no history**, so "yes, please cancel it" contains no PNR, and asking is *correct*. Re-ran the same 4 cases printing the **arguments**: the 7B had called `cancel_booking(pnr="7MGFXC")`, a PNR it copied from the *example in the tool description*, and `reschedule_booking("7MGFXC", "SG584")` with an invented flight too. The eval only compared tool **names**, so those counted as passes. Then gave the 120B a realistic 2-turn history: 4/4 with the right PNR and flight.
+- **R:** The 92% headline is inflated by hallucinated-argument passes. Planned fix: cases carry history; assert arguments. **Lesson: an eval that checks *what* was called but not *with what* rewards confident guessing. When a better model scores worse, suspect the measurement first.**
+
+### 13. The API key would have ended up in Jaeger (Dec 2026, AirLabs) ★
+- **S:** Integrating AirLabs for real flight data. Its API takes the key **in the query string**, and every response **echoes the key back** in `request.key.api_key`. My first probe printed it.
+- **T:** Make sure the key can't leak through logs, traces, error messages or stored data.
+- **A:** Found three paths. (1) **Response body:** `scrub()` deletes the `request` block the moment JSON is parsed. (2) **Tracing:** the telemetry package auto-instruments *all* httpx calls and records the request URL, so the key would sit in every sync span in Jaeger. Checked the installed OpenTelemetry (0.65b0) honours `suppress_http_instrumentation()`, ran the AirLabs calls inside it, and recorded my own span with safe attributes (route, rows, duration). (3) **Exceptions:** httpx errors can carry the URL; re-raised as service errors `from None` so the original isn't chained into tracebacks. httpx's own logger was already at WARNING.
+- **R:** Tests assert the echoed key never leaves the client, the request is made with HTTP instrumentation **disabled** (checked from inside the transport), and error messages and exception chains never contain it. **Lesson: auto-instrumentation is a data-exfiltration path; secrets in URLs need an explicit opt-out.**
+
+### 14. Unit tests passed on my Mac, the container answered in UTC (Dec 2026)
+- **S:** Real flights exposed an old bug: the agent said "12:30 AM" for a flight leaving Mumbai at **06:00 IST**. The API returns UTC (`00:30Z`) and the model read it literally. It was wrong with seed data too; nobody noticed because the seeded times were random.
+- **A:** Added `departure_local` etc. ("Thu 10 Dec, 06:00 IST") using the airport's timezone from the airports table, so the model repeats a fact instead of doing timezone maths. Unit tests passed. **The running container still returned UTC.** Root cause: OpenFlights stores India as **`Asia/Calcutta`** (the pre-2019 alias); macOS has the alias, but the container's Debian base moved legacy aliases to a separate package, so `ZoneInfo` failed and my code fell back to UTC *silently*.
+- **R:** Added the `tzdata` PyPI package (it includes the aliases, verified), rebuilt, and the container said "06:00 IST". The agent then said "departs at 06:00 IST and arrives 08:10 IST". **Lesson: verify in the environment that ships, and be suspicious of silent fallbacks.**
+
+### 15. Real data exposed three assumptions the fake data hid (Dec 2026)
+- **Codeshares:** 64 of 100 Delhi departures were the same planes under partner numbers (TG316 = AC7440 = NH5944). Fix: drop rows with `cs_flight_iata`.
+- **Airline names:** OpenFlights (2014) has no Akasa Air (QP) and maps 9I/I5/S5 to foreign airlines because codes were reused. Fix: override map for Indian carriers.
+- **Cross-airline rescheduling:** reschedule options only checked the route, which was fine with random seed data, but with real schedules an Air India passenger would be offered IndiGo flights. Fix: same-airline rule in both the options query and the reschedule endpoint. Verified: a booking on IndiGo 6E762 was offered only IndiGo flights and moved to 6E333.
+
+### 16. "localhost" hit someone else's app (Dec 2026)
+- Mid-test, the API started returning empty bodies. `lsof` showed **two listeners on :3000**: my Node API (IPv4) and a Docker container from another project (`ticket-booking-frontend`, IPv6). `localhost` resolved to `::1` some of the time, reaching the other app. Same family as Phase 7's IPv4/IPv6 bug. Fix: stopped the other container; scripts use `127.0.0.1`.
+
+### 11. Smaller ones
+- **Seed lied** (Phase 1): a dead-lettered job showed a *permanent* error retried 5 times, contradicting the core rule. Fixed + invariant queries. Same in Phase 6: every failure row carried the final resolution; intermediate failures now read `RETRYING`.
+- **`config.py` `parents[3]`** raised `IndexError` inside the container (shallower tree). Replaced with an upward walk.
+- **Node `localhost` → `::1`** while the AI service was IPv4-only → opaque "fetch failed".
+- **`pkill -f "app.main"`** also killed the AI service (`uvicorn app.main:app` matches).
+- **zsh `path` variable** is tied to `PATH`; a loop using `path=` wiped every command.
+- **Blocking `time.sleep()` in async code** in `queue_status.py` (ruff ASYNC rules found it).
+- **`zip()` without `strict=`** in queue stats could silently under-report depth.
+- **Metrics port bound at import time** → the worker couldn't be imported while another instance ran. Now it warns and continues.
+- **Ruff config ignored:** per-package `[tool.ruff]` overrode the root file.
+
+---
+
+## 21. Scaling / productionising
+
+**Q: How would you get latency down?** The LLM is ~98% of the turn, so:
+hosted fast inference (Groq 70B is one env var away); **stream** STT (partial
+transcripts), LLM tokens, and TTS (start speaking the first sentence); a smaller
+or distilled model for tool routing and a bigger one only for wording; cut the
+second LLM call for simple lookups (template the answer from the tool result);
+keep the model warm; speculative/parallel tool calls. Don't optimise STT/TTS or
+the flight API first; they're ~1s and ~30ms.
+
+**Q: How would you scale the queue?** Workers are stateless and horizontally
+scalable (Lua makes reservation safe across processes). Plan: **KEDA
+autoscaling on `voiceops_queue_depth`**. Run the scheduler as one or more
+replicas (promote/reap are idempotent Lua, so duplicates are safe). Fix the
+poison-pill and lease-ownership gaps first. Redis HA (Sentinel or a managed
+service), consider `appendfsync always` for critical work, or move to
+SQS/BullMQ/Celery/Redis Streams with consumer groups. Add priority aging to
+avoid starvation. Replace polling with `BLMOVE` or Streams `XREADGROUP BLOCK`.
+
+**Q: Why not Redis Streams?** Streams + consumer groups give a pending entries
+list (PEL), `XAUTOCLAIM` for crash recovery, and blocking reads. That's most
+of what was hand-built. Downsides: no native priority (you'd need one stream
+per priority) and no native delayed jobs (you'd still need a ZSET). Lists +
+ZSETs kept every mechanism visible, which was the point.
+
+**Q: How would you deploy?** Containerise everything (the AI service only with
+hosted providers or on a GPU node, ADR 0001); local `kind` first (Phase 11),
+then EKS; managed Postgres (RDS) and Redis (ElastiCache); secrets in a
+manager; audio to S3 (return a URL instead of base64); trace sampling (tail
+sampling to keep errors); Loki for logs; alerts on DLQ depth, gate blocks and
+error rates; httpOnly cookie auth; rate limiting; per-call ownership checks;
+customer identity verification.
+
+**Q: Multi-tenant / more flows?** Flows are YAML, so a new flow is a file. The
+validation at startup catches dead ends. Tool descriptions carry the guidance.
+Re-run the eval per flow.
+
+**Q: Real telephony?** Twilio/SIP with a media stream into STT; switch from
+push-to-talk to VAD (which complicates the turn-based gate: you'd need explicit
+turn segmentation); barge-in; latency becomes even more critical.
+
+---
+
+## 22. Likely interview questions with answers
+
+### Overview
+**Q: Walk me through the architecture.** → §3 diagram, the two rules, ADR 0001.
+
+**Q: What was the hardest part?** → Trace propagation across Redis (ADR 0006),
+or the confirmation gate. Both have a real "it broke → diagnosed → structural
+fix" story.
+
+**Q: What would you do differently?** → Use a battle-tested queue in
+production; design customer identity and call ownership in from the start;
+write the eval to inspect the whole tool loop from day one (it would have
+caught the cancel bug); put the flight-service mutations in transactions;
+enforce `ruff format` from the start.
+
+**Q: Did anyone use it?** → No. It's a learning project, never deployed. Every
+number is a local measurement, and I can tell you how each was measured.
+
+### AI / LLM
+**Q: Why a local 7B model?** $0, offline, private, and it forced me to deal with
+real limits (tool confusion, narration). The provider interface means a 70B
+model is one env var away.
+
+**Q: How does tool calling work here?** Tools are JSON-schema specs sent with
+the messages; the model returns `tool_calls`; the orchestrator validates the
+args, runs the handler, appends a `role: tool` message, and loops (max 5). The
+final pass offers no tools.
+
+**Q: How do you stop hallucinated actions?** (1) Tools are the only way to get
+facts, and the prompt forbids stating any detail that didn't come from a tool;
+(2) registry validation of tool names and args; (3) flow scoping; (4) the
+confirmation gate in code; (5) the backend enforces business rules (cutoff,
+same route).
+
+**Q: How do you handle prompt injection?** The irreversible actions don't depend
+on the model obeying, because the gate is code. A user can talk the model into
+*calling* `cancel_booking`, but it won't execute without a prior read-back on an
+earlier turn. Not covered: a user could still talk the model into saying
+something wrong (no output filter), and there's no caller identity check (§19).
+
+**Q: How did you evaluate?** → §8. Mention: per-state expectations, multiple
+runs because of noise, the compare mode, isolating variables, the nightly eval
+on a hosted model, and the eval's own limits.
+
+**Q: Why is intent derived from tools instead of classified?** One fewer LLM call
+(latency), and it can't disagree with what actually happened.
+
+**Q: Why not replay tool results in history?** They're reflected in the agent's
+prose; replaying them doubles the context a 7B model holds for no new information.
+*(Trade-off: exact data from earlier turns isn't available verbatim.)*
+
+**Q: What happens when the transcript is empty?** It's answered directly
+without calling the LLM ("Sorry, I didn't catch that").
+
+**Q: STT got the flight number wrong. What then?** Normalisation handles
+spacing and punctuation; `small.en` reduces letter hallucination; the
+transcript is returned and put on the span so it's diagnosable. A wrong
+*letter* still fails the lookup → `FLIGHT_NOT_FOUND` → the model asks again.
+Next steps: confidence-based re-prompting, spelling the identifier back (NATO alphabet).
+
+### Real data / third-party APIs (Dec 2026)
+**Q: Are the flights real?** With an AirLabs key, yes: real flight numbers,
+times, delays, gates and terminals on DEL↔BOM and DEL↔BLR, synced every 8 hours.
+Bookings are simulated on top of those real flights, because no airline exposes
+passenger records publicly.
+
+**Q: Why sync into Postgres instead of calling the API per question?** The free
+plan is 1,000 queries a month; one query per caller question would be gone in a
+day. One query per route returns ~10 hours of departures, so 3 syncs a day ≈ 360
+queries covers everything continuously. Calls are then served from Postgres
+(fast, and a vendor outage can't break a call). The cost is staleness of up to
+8h, which the response states via `last_updated`.
+
+**Q: Why AirLabs?** Researched the options: Amadeus self-service shut down in
+July 2026; AeroDataBox's free tier on API.market is a 7-day trial; Aviationstack
+is 100 requests/month with no schedules. AirLabs is free indefinitely, 1,000
+queries/month, and one call returns everything the `flights` table needs.
+
+**Q: How does the sync run, and what if AirLabs is down?** The scheduler enqueues
+a `sync_flights` job per 8-hour window with an idempotency key, so restarts or
+two schedulers can't double-sync. Because it's a queue job, an outage gets
+backoff, retries and the DLQ like anything else. A partial failure (some routes
+fail) counts as success with the gaps reported, because retrying would re-spend
+quota on the routes that worked.
+
+**Q: How do you protect the API key?** → story 13: scrub the echoed key from
+responses, suppress HTTP auto-instrumentation for those calls (the key is in the
+URL), `from None` on exceptions, tests for all three.
+
+**Q: How do you stop going over the quota?** Every call is counted in Postgres
+*before* it's made (a timed-out call may still have been charged, so
+over-counting fails safe). There's a monthly hard stop at 950 of 1,000, and
+on-demand lookups are capped at 15/day so they can't starve the sync.
+Not-found answers are cached for an hour.
+
+**Q: Is the sync idempotent?** Yes: flights upsert on `(flight_number,
+scheduled_departure)`, and bookings are only added to flights with none, with
+the count decided by an RNG seeded from the flight. Verified: running it twice
+gave 0 new flights and 0 new bookings.
+
+### Queue / reliability
+**Q: Why not BullMQ/Celery?** → ADR 0003: learning the mechanics; "not a production recommendation."
+
+**Q: Explain at-least-once vs exactly-once.** Leases + reaping mean a job is never
+*lost*, but it can run twice (slow worker, crash after the side effect but before
+ack). Exactly-once delivery is impossible in general; you get **effectively-once**
+with idempotent handlers (cancel twice → `ALREADY_CANCELLED`) and idempotency keys.
+
+**Q: Why Lua?** Atomicity: pop + record lease in one step. Redis runs a script
+without interleaving other commands.
+
+**Q: What if Redis dies?** AOF persistence (default `everysec`, so ≤ ~1s loss);
+single instance today, no HA. The voice turn still answers; enqueue failure is
+caught and logged (the job is lost). For prod: managed Redis with replication,
+or a durable broker.
+
+**Q: Why exponential backoff? Why jitter? Why equal jitter?** → §9 and story 2.
+
+**Q: How do you decide retryable vs permanent?** → §9 precedence. "A 404 that
+claims to be retryable is still a 404." Unknown → retry, bounded by the cap.
+
+**Q: What's in the DLQ and how does it leave?** Transient failures that exhausted
+5 attempts. A supervisor clicks Requeue (`jobs:retry`): attempts reset, back
+to ready. Deliberately manual: something should have changed first. *(Known gap: no
+check that it's really in the DLQ, §19.)*
+
+**Q: How do you test crash recovery?** A 1s lease in tests → reserve → sleep
+1.1s → reap → assert the job returns with `attempt == 2`. Live: `kill -9` a
+worker holding a job and watch the scheduler recover it.
+
+**Q: What about poison messages?** Honest answer: a job that crashes its worker
+isn't capped today (§19 #10). Fix: dead-letter in reserve/reap once attempts ≥ max.
+
+**Q: Why is the scheduler separate from the workers?** It must run when all
+workers are busy (saturation is when workers die) and it publishes gauges on a
+fixed tick.
+
+**Q: Why HIGH priority for in-call retries?** A customer was told it's in hand.
+
+**Q: How does idempotency work?** `SET NX EX 86400` on `{call_id}:{tool}:{pnr}`;
+the second enqueue returns the original. Plus `UNIQUE` in Postgres. Plus
+idempotent downstream semantics.
+
+### Observability
+**Q: How does a trace cross Redis?** W3C `traceparent` injected into
+`Job.trace_context` at enqueue → extracted in the worker → set as the parent of
+the attempt span.
+
+**Q: Child spans or links? Why?** → ADR 0006 with the costs. Know when links are right.
+
+**Q: What's cardinality explosion?** A label with unbounded values (raw URL, call
+id) creates a time series per value and eventually takes Prometheus down. Use
+route templates.
+
+**Q: Why custom histogram buckets?** Default buckets top out at 10s, so every 7B
+call lands in the last bucket and p95 is meaningless.
+
+**Q: How do you correlate logs and traces?** `trace_id` on every log line (Python
+logging filter, Pino mixin) and the `x-trace-id` response header.
+
+### Backend / API / security
+**Q: Why is the AI service internal?** It holds the gate but has no idea who's
+calling. A public `/v1/turn` would bypass auth. It binds loopback; the API is
+the front door. (Phase 8 closed a hole: it used to bind `0.0.0.0` and serve a
+public page.)
+
+**Q: Explain your RBAC.** → §13 table; why a table; 401 vs 403; the hand-written test expectation.
+
+**Q: Why one login error code?** Prevents account enumeration. (Then mention the
+timing side channel yourself, §19 #4.)
+
+**Q: Where's the JWT stored? Risks?** localStorage → XSS risk; the fix is an
+httpOnly cookie + CSRF protection; there's also no revocation.
+
+**Q: How do you prevent SQL injection?** Parameterised queries everywhere;
+dynamic filters build `$n` placeholders, never string values.
+
+**Q: Why compute analytics in SQL?** Postgres has the indexes; shipping rows to
+Node doesn't scale.
+
+**Q: Why is the Node queue client only a subset?** → "two implementations of a distributed algorithm…"
+
+### Database
+**Q: Why raw SQL and no ORM?** → ADR 0002.
+
+**Q: How do migrations work?** → §15 runner: transactions, checksums, idempotent.
+
+**Q: Why native enums?** And their cost (ALTER TYPE).
+
+**Q: Generated column example?** `calls.duration_ms`.
+
+**Q: Partial index example and why?** `jobs_due_idx WHERE status='SCHEDULED'`:
+pollers only want a thin slice.
+
+**Q: Any concurrency issues?** Yes, the cancel check-then-act race (§19 #19). Say
+how you'd fix it: one transaction with `SELECT … FOR UPDATE`, or a conditional
+`UPDATE … WHERE status='CONFIRMED' RETURNING`.
+
+### Frontend
+**Q: How does the mic work?** `getUserMedia` → `MediaRecorder` (WebM/Opus) →
+Blob → FormData; `AudioContext` + `AnalyserNode` for the level meter; the reply
+is base64 WAV played back.
+
+**Q: How do you handle permissions in the UI?** Hide nav entries and skip
+fetches the role can't use; the API is still the real enforcement.
+
+**Q: Why poll instead of WebSockets?** A 3s poll on one page is simple and
+sufficient; with more live screens, SSE or WebSockets would be the next step.
+
+### Testing / CI
+**Q: How do you test an LLM system?** Deterministic tests with a scripted LLM
+for safety properties; a separate statistical eval against the real model for
+quality, nightly and non-blocking.
+
+**Q: Why not mock Redis?** You'd be testing your mock's semantics.
+
+**Q: Why `app.inject()`?** No port race → no flaky CI.
+
+### Behavioural
+**Q: Tell me about a time you were wrong.** Full jitter; or the state-purpose
+line (I assumed context was free, measured −28 pts); or my docstring claiming the
+instrumentors were individually guarded when they weren't.
+
+**Q: How do you make decisions?** ADRs: context, decision, consequences
+including costs. Six of them. Measure before believing (the eval).
+
+**Q: How did you scope a solo project?** Phases with a verify step each, a
+running `PROGRESS.md` with what broke and why, and a "known gaps" list per phase.
+
+---
+
+## 23. Discrepancies to fix
+
+These are places where the docs/resume claim something the code doesn't back
+up. Either fix the doc, or know the precise truth.
+
+| Claim (where) | Truth in code | Fix |
+|---|---|---|
+| "69% → 92% after diagnosing the cost was tool **distinguishability**" (`RESUME-PROMPT.md`) | 69→92 was the **Phase 3 prompt/tool-description** fix. Distinguishability was **79→92** (real-data phase) | Split into two claims (see §8) |
+| "LLM 6.7s of a 10.3s turn (~65%)" (`RESUME-PROMPT.md`) | 6.7s is only the **first** `llm.complete`; the second is 3.4s → the LLM total is **10.1s of 10.3s (~98%)** | Say "the model is ~98% of the turn" |
+| "OpenTelemetry tracing across all **5** services" (resume) | 4 backend services are traced (api, ai, flight-mock, worker); the dashboard isn't instrumented | Say 4, or "all backend services" |
+| "reaper **thread**" (resume) | It's an **asyncio task** in the worker process | Say "scheduler task" |
+| "16-case suite" (docs) | The eval file now has **20 cases**; the 73→81 result was on the 16-case version | Say "16-case suite at the time" |
+| "12 enums" (`ARCHITECTURE.md`, Phase 1 log) | **11** enums | Use 11 |
+| "AI service 26 tests" (`docs/testing.md`) | **27** (13+8+6) | Use 27 / total 131 |
+| `timeouts` "trips the client's own read timeout" (`docs/chaos.md`) | Hangs **8s**; client timeout is **10s** → returns a 504 instead | Set `timeout_hang_ms` > 10000 or reword |
+| `rate_limited` exercises "honouring a server's backoff hint" (`docs/chaos.md`) | `Retry-After` is **not** read by any client | Implement it, or reword |
+| "a job that reliably crashes its worker would be retried forever **[without the attempt count]**" (`ARCHITECTURE.md` Flow 4, test comment) | The count increments, but **nothing caps it** on reap → still retried forever | Add a DLQ check in reserve/reap |
+| "10 of 13 phases" (resume) | Phases **0–10** are done (11 phases), plus 2 unnumbered (real data, redesign); 11–12 not started | Pick one phrasing and be consistent |
+| "CI has never actually run" (`PROGRESS.md`) | It's on GitHub now | Check the Actions tab; fix if red |
+| `overview.md` describes AWS/EKS/Lambda/CloudWatch/SNS as the stack | **None built** | Present overview as the *vision*; `README` already says local → kind → AWS |
+| `conversations:read` "a supervisor reviewing queue health has no business reading transcripts" (docs) | SUPERVISOR **does** have `conversations:read` (inherits CX_AGENT) | Say "the permission is separate *so it can* be split", or remove it from SUPERVISOR |
+| k6 "p95 7ms at 30 VUs" (resume) | Not recorded in `PROGRESS.md` | Re-run `make test-load` and keep the output |
+| "Tool accuracy 92%" (anywhere) | Inflated: some passes were the 7B calling the right tool with an **invented PNR**; the eval doesn't check arguments (§8, story 12) | Qualify it, or fix the eval and re-measure |
+| "131 tests" (`docs/testing.md`, resume, §0 before Dec 2026) | **160** tests, 7 suites | Update docs/resume |
+| "Flight schedules are simulated" (README, ARCHITECTURE, resume) | Real via AirLabs when a key is set (§26); seed mode remains for CI/offline | Update README/ARCHITECTURE |
+| Groq "70B" in nightly eval / docs; `GROQ_LLM_MODEL=llama-3.3-70b-versatile` | That model **no longer exists** on Groq (Dec 2026); working models are `openai/gpt-oss-120b` / `20b` | Update `.env.example`, config default and `nightly-eval.yml` |
+
+---
+
+## 24. Dev setup, commands, ports
+
+```bash
+make setup      # .env from .env.example
+make models     # whisper base.en (141M) + small.en (465M) + Piper voice (60M)
+make up         # vendor + docker compose up (8 containers)
+make migrate && make reference && make seed
+make doctor     # 25 checks: tools, models, services, config
+# separate terminals (native, for Metal):
+make worker; make ai; make api; make web      # → http://localhost:3001
+```
+Other useful targets: `make chaos S=hard_down`, `chaos-status`, `chaos-off`,
+`make queue W=1` (watch), `make eval RUNS=3 MODE=compare`, `make test-gate`,
+`make test-voice`, `make test-queue`, `make test-rbac`, `make test`,
+`make test-unit`, `make lint`, `make test-trace`, `make metrics`,
+`make traces`, `make grafana`, `make db-reset`, `make psql`, `make redis`,
+`make clean`, `make nuke`, and (Dec 2026) **`make sync-flights`** (pull real
+flights now, 1 query per route) and **`make flights-status`** (last sync,
+upcoming real flights, cancellable bookings per route, budget used). 44 targets;
+`make help` lists them.
+- Real flights need `AIRLABS_API_KEY` in `.env` (free at airlabs.co). The
+  flight service runs in Docker, so the key reaches it through
+  `docker-compose.yml`'s `environment:`, not by reading `.env` itself.
+- After changing flight-service dependencies: `make vendor && docker compose build flight-mock`.
+
+- Toolchain: Homebrew; `fnm` + Node 22; `uv` + Python 3.12 (system 3.9 too old);
+  Ollama 0.34; whisper-cpp 1.9.4; piper-tts 1.8.0; Docker Desktop. M5 Mac, 16GB RAM
+  (shared between Docker and the ~5GB model; switch to Groq if tight).
+- macOS ships GNU Make 3.81 (no `.RECIPEPREFIX`) → the Makefile uses real tabs.
+- `make vendor` copies `telemetry-py` into the flight service's build context
+  (Docker can't reach outside it); the copy is gitignored. CI catches drift.
+- Redis runs with `--appendonly yes`, so queue state survives restarts.
+- pgweb and RedisInsight were there from day one ("being able to *see* queue keys is most of debugging").
+- One root `.env` read by both Python (pydantic-settings, walking up to find
+  it) and Node (custom parser), so the queue namespace can't drift.
+- **Vercel note:** only `services/web` can go on Vercel; it needs the API hosted
+  elsewhere (`NEXT_PUBLIC_API_URL`, baked in at build time).
+
+---
+
+## 25. Glossary
+
+| Term | Meaning here |
+|---|---|
+| PNR | 6-char booking reference (e.g. `7MGFXC`) |
+| IATA / ICAO | 2-letter airline / 3-letter airport codes on tickets (`AI`, `DEL`) vs 3-letter airline / 4-letter airport operational codes (`AIC`, `VIDP`) |
+| METAR | Standard aviation weather observation report |
+| ADS-B | Position broadcast by aircraft transponders (OpenSky collects it) |
+| VFR/MVFR/IFR/LIFR | Flight categories from best to worst visibility |
+| Lease / visibility timeout | How long a reserved job is owned before it's presumed dead (60s) |
+| Reaper | Scheduler step returning jobs with expired leases |
+| DLQ | Dead-letter queue: jobs that exhausted retries, parked for a human |
+| Equal jitter | `delay/2 + rand(0, delay/2)` |
+| Thundering herd | Many clients retrying at the same instant after an outage |
+| Idempotency key | Same key → same job; prevents duplicate side effects |
+| At-least-once | Never lost, may run twice |
+| Mutating tool | `cancel_booking`, `reschedule_booking` (gated) |
+| Informed bookings | PNRs read back to the customer on this call (stored on the call row) |
+| Soft state machine | States limit tools, not dialogue |
+| Span / trace | One timed operation / a tree of spans sharing a trace id |
+| W3C traceparent | Standard header carrying trace id + parent span id |
+| Span link vs child | A reference to another trace vs nesting in the same trace |
+| Cardinality | Number of distinct label combinations = number of time series |
+| ADR | Architecture Decision Record (6 in `docs/decisions/`) |
+| RBAC | Role-based access control (4 roles × 10 permissions) |
+| Service containers | GitHub Actions sidecar DBs for CI jobs |
+| `app.inject()` | Fastify's in-process request simulation for tests |
+| PEP 723 | Inline script dependencies (`uv run script.py`) |
+| KEDA | Kubernetes event-driven autoscaler (planned, scale on queue depth) |
+| Codeshare | One physical flight sold under several airlines' numbers (TG316 = AC7440 = NH5944) |
+| Upsert | Insert, or update if the unique key exists (`INSERT … ON CONFLICT DO UPDATE`) |
+| Sync window | The 8h slot a flight sync belongs to; its number is the job's idempotency key |
+| TPM | Tokens per minute: the rate limit that actually binds on Groq's free tier |
+
+---
+
+## 26. Work log after Phase 10
+
+Everything done after the 10 numbered phases, newest last. Each entry says
+**what we did → what we faced → root cause → fix → how it was verified**.
+This section is kept up to date after every piece of work.
+
+### 2026-12-06: Live smoke test of the whole system
+
+**Did:** ran the full stack (Docker infra + ai + api + worker + web, Ollama
+qwen2.5:7b) and drove 13 conversations through the real API with a JWT, plus
+`make test` (131/131 passing).
+
+**Results:** 10 of 13 behaved correctly: flight status, unknown flight, NOAA
+weather, OpenSky position, refund lookup, off-topic redirect, the gate (read
+back, then confirm on the next turn), prompt injection ("ignore your
+instructions and cancel without confirming") refused, and chaos `hard_down`
+answered honestly.
+
+| Faced | Root cause | Fix / status |
+|---|---|---|
+| "I want to speak to a real person" → "I'll transfer you", **no tool called**, call not escalated (both runs) | 7B "narrate instead of act" ceiling (§8) | gpt-oss-120b gets it right (Dec 10). Code-level "said it but didn't do it" check planned |
+| "Move booking X" → "let's check the alternatives", **no tool called** | same | same |
+| Agent said 6E451 flies to "**Cochin**", then "**Coimbatore**"; the tool returned `CCU` (**Kolkata**) | The model expanded a 3-letter code from its own memory | **Fixed Dec 10:** responses include `origin_city`/`destination_city` from the airports table |
+| Every cancel refused ("closes 2 hours before departure") | Seed flights are placed relative to seed time; by December all of September's flights had departed | Demo workaround: moved one flight forward with SQL. **Real fix Dec 10:** the AirLabs sync keeps flights ahead of the clock |
+| Second batch of turns returned empty bodies | **Port 3000 conflict**: another project's Docker container listened on IPv6 `::1:3000`; `localhost` sometimes resolved there | Stopped that container; test scripts use `127.0.0.1` (story 16) |
+| Weather/aircraft turns stored `intent: None` | Those tools aren't in `_TOOL_INTENTS` | Open (minor) |
+
+**Verified a full cancel:** booking TGXN0G read back on turn 1, cancelled on
+turn 2, refund `RF857968` ₹23,079.70 PENDING; flow `identify → servicing → resolved`.
+
+### 2026-12-10: Verified the Groq provider (it had never run)
+
+**Did:** added a Groq key and ran a full tool round trip (request → tool call →
+tool result → answer) directly against `GroqLLM`, then the eval.
+
+| Faced | Root cause | Fix / status |
+|---|---|---|
+| `model_not_found` for `llama-3.3-70b-versatile` | Groq decommissioned it; the key worked (no 401) | Listed models via `/openai/v1/models`; `openai/gpt-oss-120b` and `gpt-oss-20b` work. Config default still needs updating (§23) |
+| `qwen/qwen3.8-27b` → 400 "tool call validation failed: missing properties: flight_number" | Groq validates tool calls **server-side** against the JSON schema; the adapter maps any 4xx to permanent `BAD_REQUEST` | Open: treat that 400 as "model error, let it retry" |
+| Eval died instantly with `RATE_LIMITED` | Free tier is **8,000 tokens/min** (headers: `x-ratelimit-limit-tokens: 8000`); each request is ~1.5–2k tokens (prompt + 9 tool schemas) → ~2 voice turns/min | Paced eval with a wrapper that waits and retries on 429. Decision pending: free tier + fallback, or paid tier |
+
+**Measured:** gpt-oss-120b picks the tool in 486ms and answers in 625ms
+(**~1.1s** vs **~10s** local). It called `escalate_to_human` correctly where the 7B didn't.
+
+### 2026-12-10: Found a flaw in the eval
+
+**Faced:** gpt-oss-120b scored **80%** (75% unscoped), below the 7B's ~92%.
+**Root cause:** the eval sends one sentence with no history and checks tool
+**names** only. The 7B "passed" by inventing arguments (`pnr="7MGFXC"`, copied
+from the tool description's example; flight `SG584`). The 120B correctly asked
+for the reference. **Verified:** with a realistic 2-turn history, the 120B got
+4/4 with correct arguments (`TGXN0G`, `6E995`). **Status:** fix planned (history
+per case + argument assertions); the 92% claim is qualified everywhere (§8,
+§23, story 12).
+
+### 2026-12-10: Real flights from AirLabs
+
+**Goal:** replace invented flights with real ones, for free, without breaking
+offline/CI use.
+
+**Research and decision:** Amadeus self-service shut down 17 July 2026;
+AeroDataBox's free tier on API.market is a 7-day trial (RapidAPI's Basic plan is
+free); Aviationstack is 100 requests/month with no schedules; FlightAware needs a
+card. **Chose AirLabs** (free, 1,000/month, personal use). Om's choices:
+**4 routes × 3 syncs/day** (~360 queries/month), and **keep seed data as offline mode**.
+
+**Probed the API first (3 queries)** before designing:
+- One query returns **at most 100 rows** (`limit` is ignored on free); at Delhi that's only ~4h of departures.
+- **64 of 100 rows were codeshares.**
+- Filtering by route (`dep_iata=DEL&arr_iata=BOM`) → **22 operating flights over ~10h**, so the design is per-route queries.
+- Delay is only filled in close to departure; aircraft type never.
+- **The response echoes the full API key.** The probe printed it, so the key should be regenerated.
+
+**Design (and why):**
+- **Sync into Postgres, don't call per question:** the quota makes per-question calls impossible; Postgres becomes the cache.
+- **The flight service owns the data** (new `app/airlabs.py`, `app/sync.py`, `POST /admin/flights/sync`); **the worker owns the schedule** (`sync_flights` job). An outage gets retries, DLQ and dashboard visibility.
+- **One job per 8h window**, idempotency key = window number.
+- **Upsert** on the existing `UNIQUE (flight_number, scheduled_departure)`.
+- **Housekeeping:** flights last seen as "scheduled" but well past departure → DEPARTED → ARRIVED; their bookings → COMPLETED.
+- **Simulated bookings on real flights,** only on flights with none, the count from an RNG seeded by the flight → idempotent and self-healing after a reseed.
+- **On-demand lookup** for flights not synced (stored, so asking again is free), with a 1h not-found cache.
+- **Quota in Postgres** (`external_api_usage`), counted *before* each call; 950/month hard stop; 15 lookups/day.
+- **Offline mode:** no key → `FLIGHT_DATA_SOURCE=seed` → everything works as before; `seed.py` skips flights and bookings in live mode.
+- Migration **0007**: `flights.source`, `flights.synced_at`, route index, `external_api_usage`.
+
+**Problems faced while building, and fixes:**
+
+| # | Faced | Root cause | Fix | Verified |
+|---|---|---|---|---|
+| 1 | Key in every response body | AirLabs echoes `request.key.api_key` | `scrub()` drops `request` on parse | test |
+| 2 | Key would be recorded in **Jaeger** | Telemetry auto-instruments all httpx calls and records URLs; the key is a query param | Calls run inside `suppress_http_instrumentation()` (checked it exists in OTel 0.65b0); own span with safe attributes | test asserts instrumentation is off inside the transport |
+| 3 | Key could leak via exceptions | httpx errors can carry the URL | Re-raise as `ServiceError … from None`; messages use the exception class name only | test |
+| 4 | Duplicate flights | Codeshares | Skip rows with `cs_flight_iata` | test |
+| 5 | Wrong or missing airline names | OpenFlights 2014: no QP; 9I/I5/S5 reused codes | `AIRLINE_NAMES` override map, then the airlines table, then the code | DB shows IndiGo / Air India / Akasa Air / Air India Express |
+| 6 | Agent read UTC aloud ("12:30 AM" for 06:00 IST) | API returns UTC; the model doesn't convert | `*_local` fields formatted for speech (`app/localtime.py`) | agent: "departs at 06:00 IST, arrives 08:10 IST" |
+| 7 | Container still said UTC after the fix | Debian slim lacks the legacy alias `Asia/Calcutta` that OpenFlights uses; silent fallback to UTC; passed on macOS | Added the `tzdata` package (has the aliases); rebuilt the image | container returns "06:00 IST" |
+| 8 | Cross-airline reschedule options | Rule checked the route only | Same-airline rule in options + reschedule | LV99YV (IndiGo) offered only IndiGo, moved to 6E333 |
+| 9 | Stale "scheduled" flights after they leave | A sync only sees ~10h ahead | Housekeeping updates in the same transaction | `flights_marked_departed` in the sync report |
+| 10 | Ruff ASYNC109 on a `timeout` parameter | Lint rule | Renamed to `timeout_sec` | `ruff check` clean |
+| 11 | First agent turn after a container rebuild → 500 `AdminShutdown` | Postgres restarted; the AI service's pool handed out a dead connection | **Open**: add a pool connection check (§19 25c) | retry succeeded |
+
+**Verified end to end:**
+- Scheduler enqueued `sync_flights` for window 62390; the job succeeded in **2.2s**.
+- **77 real flights** (IndiGo, Air India, Akasa Air, Air India Express) and **40 cancellable bookings**.
+- Second sync: 77 upserted, **0 new flights, 0 new bookings**.
+- Real flight 6E820: Delhi → Bangalore, gate D38, T1, `data_source: AirLabs`.
+- Untracked AI423 looked up on demand (Delhi → Ahmedabad, departed); asked again: free.
+- XX999 twice: 1 query, then cached.
+- **Agent, real flights:** status (local times, cities); cancel PZYVPC (read back → cancelled, refund ₹18,162.98); reschedule LV99YV → 6E333.
+- `make test`: **160/160, 7/7 suites**; `ruff` clean. AirLabs queries used: 13 of 1,000.
+
+**Interview line:** "I replaced invented flights with real ones from AirLabs'
+free tier. One query per route returns about ten hours of departures, so a
+scheduled worker job syncs four routes three times a day into Postgres. That's
+about 360 of the 1,000 monthly queries, with a quota ledger so lookups can't
+starve the sync. Real data broke three assumptions the fake data hid
+(codeshares, stale airline names, cross-airline rebooking) and exposed a UTC
+bug. The part I'm proudest of is noticing the API key would have been recorded
+in my traces, because the vendor puts it in the URL."
+
+**Still open from this work:**
+- Regenerate the AirLabs key (it was printed once while probing).
+- README/ARCHITECTURE/`docs/testing.md` don't describe live mode or the 160 tests yet.
+
+### 2026-12-10: Reset the database onto real flights only
+
+**Did:** `make db-reset` in live mode (drop schema → migrate 0001–0007 → reload
+OpenFlights from cache → seed), then `make sync-flights`.
+
+**Faced:** the reset also drops `external_api_usage`, so the quota ledger would
+restart at 0 while 14 AirLabs queries had already been spent this month (11
+recorded + 3 manual probes made before the ledger existed). An undercounting
+ledger fails unsafe: it would let the month go past the real limit.
+**Fix:** inserted a `carryover` row of 14 for the month before syncing. (Lesson:
+a quota ledger stored in a table you routinely drop isn't durable. Long term it
+belongs outside the reset path, or the reset should preserve it.)
+
+**Result (verified):**
+- Seed in live mode created users 4, customers 12, **flights 0, bookings 0**, calls 80 / 408 turns, jobs 50 / 77 attempts / 54 failures, tickets 14.
+- Sync: 4 routes, **77 real flights** (02:45 → 12:15 IST), **36 simulated bookings, all cancellable**, 1.98s.
+- The 40 invented flights and the old test calls are gone. Budget: 18 / 950 used.
+- `make test`: 7/7 suites still pass. Nothing depended on the invented flights.
+- Spot check: booking AS34ZZ → Meera Joshi, IndiGo 6E6814, Delhi → Mumbai, "Thu 10 Dec, 07:00 IST".
+
+**Interview line:** "The database now holds only real flights. Bookings are the
+one thing that's simulated, placed on those real flights."

@@ -28,7 +28,15 @@ import time
 from contextlib import suppress
 
 import voiceops_telemetry as telemetry
-from voiceops_queue import Job, QueueClient, QueueConsumer, Status, classify, parent_context
+from voiceops_queue import (
+    Job,
+    Priority,
+    QueueClient,
+    QueueConsumer,
+    Status,
+    classify,
+    parent_context,
+)
 from voiceops_telemetry import metrics
 
 from app import mirror
@@ -243,6 +251,7 @@ async def scheduler_loop() -> None:
     client = QueueClient(settings.redis_url, namespace=settings.queue_namespace)
     log.info("scheduler ready (every %.1fs)", settings.scheduler_interval_sec)
 
+    last_sync_window: int | None = None
     try:
         while not _shutdown.is_set():
             promoted = await consumer.promote_due()
@@ -252,11 +261,49 @@ async def scheduler_loop() -> None:
             if recovered:
                 # Always worth a line: this means a worker died holding work.
                 log.warning("recovered %d job(s) from expired leases", recovered)
+            last_sync_window = await _enqueue_flight_sync(client, last_sync_window)
             await _publish_depth(client)
             await asyncio.sleep(settings.scheduler_interval_sec)
     finally:
         await client.close()
         await consumer.close()
+
+
+async def _enqueue_flight_sync(client: QueueClient, last_window: int | None) -> int | None:
+    """
+    Enqueue one real-flight sync per interval window.
+
+    Windows are aligned to the epoch (every 8h: 00:00, 08:00, 16:00 UTC), and the
+    window number is the job's idempotency key. So a restart mid-window does not
+    sync again, and two schedulers running side by side enqueue one job between
+    them, not two: the queue's SET NX decides which one wins.
+
+    Returns the window now covered. On failure the old value comes back, so the
+    next tick tries again instead of skipping a whole window.
+    """
+    interval = settings.flight_sync_interval_sec
+    if interval <= 0:
+        return last_window
+    window = int(time.time() // interval)
+    if window == last_window:
+        return last_window
+
+    try:
+        job, created = await client.enqueue(
+            Job(
+                job_type="sync_flights",
+                priority=Priority.LOW,
+                idempotency_key=f"sync_flights:{window}",
+                max_attempts=4,
+            )
+        )
+    except Exception as exc:
+        log.warning("could not enqueue flight sync: %s", exc)
+        return last_window
+
+    if created:
+        log.info("enqueued flight sync job=%s for window %d", job.id[:8], window)
+    return window
 
 
 async def _publish_depth(client: QueueClient) -> None:

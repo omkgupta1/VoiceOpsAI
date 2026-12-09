@@ -40,5 +40,14 @@ class Settings(BaseSettings):
     # Idle poll interval when no work is waiting.
     poll_interval_sec: float = 0.1
 
+    # How often the scheduler enqueues a real-flight sync. Each sync returns about
+    # ten hours of departures, so every eight hours keeps coverage continuous.
+    # 0 turns the schedule off; the flight service decides whether a sync does
+    # anything (it is a no-op without an AirLabs key).
+    flight_sync_interval_sec: float = 8 * 3600
+    # A sync is one upstream call per route plus a database transaction — far
+    # slower than a booking call, but it must still finish inside the lease.
+    flight_sync_timeout_sec: float = 45.0
+
 
 settings = Settings()

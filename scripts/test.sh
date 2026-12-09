@@ -34,6 +34,7 @@ in_dir() { local d=$1; shift; (cd "$d" && "$@"); }
 if [ "$MODE" = "unit" ] || [ "$MODE" = "all" ]; then
   run "queue — unit"      in_dir packages/queue-py uv run pytest -m "not integration"
   run "ai — unit"         in_dir services/ai       uv run pytest -m "not integration and not model"
+  run "flight — unit"     in_dir services/flight-mock uv run pytest
   run "api — RBAC matrix" in_dir services/api      npx vitest run src/auth
 fi
 

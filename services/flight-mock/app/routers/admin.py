@@ -1,5 +1,5 @@
 """
-Runtime control for the chaos engine.
+Runtime control: the chaos engine, and the real-flight sync.
 
 Deliberately exempt from chaos injection — if `hard_down` could break this
 router too, there would be no way to turn it back off.
@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from fastapi import APIRouter
 
-from app import chaos
+from app import chaos, sync
 from app.chaos import SCENARIOS, ChaosConfig, state
 
 router = APIRouter(prefix="/admin", tags=["admin"])
@@ -76,3 +76,15 @@ async def reset_chaos() -> dict:
     state.config = chaos.ChaosConfig()
     state.reset_counters()
     return _snapshot()
+
+
+@router.post("/flights/sync")
+async def sync_flights() -> dict:
+    """Pull real departures from AirLabs. Spends one query per configured route."""
+    return await sync.run_sync()
+
+
+@router.get("/flights/sync")
+async def sync_status() -> dict:
+    """What the last sync left behind, and how much of the AirLabs budget is spent."""
+    return await sync.status()

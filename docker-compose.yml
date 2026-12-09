@@ -61,6 +61,12 @@ services:
       CHAOS_ERROR_RATE: ${CHAOS_ERROR_RATE:-0.0}
       CHAOS_LATENCY_MS: ${CHAOS_LATENCY_MS:-0}
       CHAOS_ERROR_KIND: ${CHAOS_ERROR_KIND:-503}
+      # Real flights. Empty FLIGHT_DATA_SOURCE means "AirLabs if a key is set".
+      FLIGHT_DATA_SOURCE: ${FLIGHT_DATA_SOURCE:-}
+      AIRLABS_API_KEY: ${AIRLABS_API_KEY:-}
+      AIRLABS_ROUTES: ${AIRLABS_ROUTES:-DEL-BOM,BOM-DEL,DEL-BLR,BLR-DEL}
+      AIRLABS_MONTHLY_BUDGET: ${AIRLABS_MONTHLY_BUDGET:-950}
+      AIRLABS_LOOKUP_DAILY_LIMIT: ${AIRLABS_LOOKUP_DAILY_LIMIT:-15}
       # Inside the compose network Jaeger is reachable by service name, not via
       # the host port mapping.
       OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318

@@ -11,7 +11,22 @@ dependencies = [
     "pydantic-settings>=2.6",
     "httpx>=0.27",
     "voiceops-telemetry",
+    "tzdata>=2024.1",
 ]
 
 [tool.uv.sources]
 voiceops-telemetry = { path = "./vendor/telemetry-py" }
+
+[dependency-groups]
+dev = [
+    "pytest>=8.3",
+    "pytest-asyncio>=0.24",
+]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]
+# `app` is a directory, not an installed package — the service runs from here.
+pythonpath = ["."]
+addopts = "-q --strict-markers"
+asyncio_default_fixture_loop_scope = "function"

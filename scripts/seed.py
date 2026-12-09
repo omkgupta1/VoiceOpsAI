@@ -102,15 +102,40 @@ PERMANENT_MODES = [
 ]
 
 
-def load_database_url() -> str:
-    if url := os.environ.get("DATABASE_URL"):
-        return url
+def env_value(name: str) -> str:
+    """A setting from the environment, falling back to the repo-root .env."""
+    if value := os.environ.get(name):
+        return value
     env_file = ROOT / ".env"
     if env_file.exists():
         for line in env_file.read_text().splitlines():
-            if line.strip().startswith("DATABASE_URL="):
+            if line.strip().startswith(f"{name}="):
                 return line.split("=", 1)[1].strip().strip("\"'")
-    sys.exit("DATABASE_URL not set and not found in .env — run `make setup`")
+    return ""
+
+
+def load_database_url() -> str:
+    return env_value("DATABASE_URL") or sys.exit(
+        "DATABASE_URL not set and not found in .env — run `make setup`"
+    )
+
+
+def live_flights() -> bool:
+    """
+    Whether flights come from AirLabs rather than from this script.
+
+    Mirrors the flight service's rule: FLIGHT_DATA_SOURCE wins if set, otherwise
+    an AirLabs key means real data. In that mode this script still seeds staff,
+    customers, calls and jobs, but invents no flights or bookings — the sync puts
+    simulated bookings on real flights instead.
+    """
+    chosen = env_value("FLIGHT_DATA_SOURCE").strip().lower()
+    if chosen in ("airlabs", "seed"):
+        return chosen == "airlabs"
+    return bool(env_value("AIRLABS_API_KEY").strip())
+
+
+LIVE = live_flights()
 
 
 def pnr() -> str:
@@ -181,7 +206,7 @@ def seed(conn: psycopg.Connection) -> dict[str, int]:
     # have variety to work with.
     route_pool = load_routes(conn)
     flights: list[tuple] = []
-    for _ in range(40):
+    for _ in range(0 if LIVE else 40):  # live mode: the AirLabs sync supplies these
         code, airline, origin, destination = random.choice(route_pool)
         departure = NOW + timedelta(days=random.randint(-2, 5), hours=random.randint(0, 23))
         duration = timedelta(minutes=random.randint(75, 210))
@@ -218,7 +243,7 @@ def seed(conn: psycopg.Connection) -> dict[str, int]:
     # ---------- bookings ----------
     bookings: list[tuple] = []
     used_pnrs: set[str] = set()
-    for _ in range(60):
+    for _ in range(0 if LIVE else 60):
         while (code := pnr()) in used_pnrs:
             pass
         used_pnrs.add(code)
@@ -468,6 +493,11 @@ def main() -> None:
     print()
     for table, count in counts.items():
         print(f"  {GREEN}seeded{RESET}   {table:<18} {count:>5}")
+    if LIVE:
+        print(
+            f"\n  {DIM}Real flights mode: flights and bookings come from AirLabs.{RESET}\n"
+            f"  {DIM}Run `make sync-flights` (the worker also does it every 8h).{RESET}"
+        )
     print(f"\n  {DIM}Staff logins: {', '.join(e for e, _, _ in STAFF)}{RESET}")
     print(f"  {DIM}Password for all seeded users: {SEED_PASSWORD}{RESET}\n")
 
