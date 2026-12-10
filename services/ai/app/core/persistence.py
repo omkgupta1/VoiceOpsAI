@@ -175,6 +175,19 @@ async def set_informed_bookings(call_id: str, informed: set[str]) -> None:
         )
 
 
+async def set_call_metadata(call_id: str, key: str, value: Any) -> None:
+    """Set one key of the call's metadata (e.g. how a phone call went)."""
+    async with _connection() as conn:
+        await conn.execute(
+            """
+            UPDATE calls
+               SET metadata = jsonb_set(coalesce(metadata, '{}'::jsonb), %s, %s::jsonb, true)
+             WHERE id = %s
+            """,
+            ([key], Json(value), call_id),
+        )
+
+
 async def get_flow_position(call_id: str) -> tuple[str | None, str | None]:
     """Which flow this call is in, and where in it. Stored on the call row."""
     async with _connection() as conn:

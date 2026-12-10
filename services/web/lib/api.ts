@@ -141,7 +141,32 @@ export const api = {
       method: 'POST',
       body: JSON.stringify({ sdp, type }),
     }),
+
+  phoneStatus: () => request<PhoneStatus>('/api/voice/phone/status'),
+
+  phoneDial: (to: string) =>
+    request<PhoneCall>('/api/voice/phone/calls', { method: 'POST', body: JSON.stringify({ to }) }),
+
+  phoneCall: (id: string) => request<PhoneCall>(`/api/voice/phone/calls/${id}`),
+
+  phoneHangUp: (id: string) =>
+    request<PhoneCall>(`/api/voice/phone/calls/${id}/hangup`, { method: 'POST' }),
 };
+
+export interface PhoneStatus {
+  enabled: boolean;
+  reason?: string;
+  /** Masked, e.g. +91•••••1234. */
+  numbers?: string[];
+}
+
+export interface PhoneCall {
+  call_id: string;
+  state: 'dialling' | 'ringing' | 'in_call' | 'ended';
+  /** How it ended: completed, no-answer, busy, canceled, failed, no_audio, dial_failed. */
+  outcome: string | null;
+  to: string;
+}
 
 // ---------- Shapes returned by the API ----------
 

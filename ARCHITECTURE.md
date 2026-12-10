@@ -151,6 +151,8 @@ This is the heart of the project. It is written from raw Redis commands on purpo
 | `realtime/brain.py` | Where a Pipecat app would put its LLM. Runs our normal `run_turn` (flows, MCP tools, the gate) for each thing the caller says. Also: undoes a booking readback the caller interrupted, drops an answer the caller talked over (unless it changed something), never lets an interruption cut a turn in half. |
 | `realtime/services.py` | Our own Groq STT and Piper TTS, wrapped as Pipecat services, so one set of providers serves every channel. |
 | `realtime/routes.py` | WebRTC signalling: the browser's offer in, our answer out. The audio then flows peer to peer. |
+| `realtime/phone.py` | Phone calls: rings an allow-listed number through Twilio, then runs the same pipeline on Twilio's audio stream (8kHz). The stream is served by a separate tiny app on its own port (8004), the only thing the tunnel exposes. |
+| `realtime/twilio.py` | The three Twilio REST calls we need (place, check, hang up) and request-signature checking. Plain httpx, no SDK. |
 | `orchestrator/session.py` | Load a call's state, run a turn, save it. Shared by text, hold-to-talk and real-time, so the gate's state can't drift between them. |
 
 **Flows — narrowing what the AI can do**
@@ -169,6 +171,7 @@ This is the heart of the project. It is written from raw Redis commands on purpo
 | `test_voice_loop.py` | Speaks real audio at the agent, end to end. Needs the real model. |
 | `test_realtime_call.py` | `make test-realtime`: phones the agent over real WebRTC with a scripted caller. Checks a hands-free answer, and that interrupting a readback stops the gate from counting it. |
 | `tests/test_realtime.py` | The real-time rules on their own: interrupted readback revoked, stale answers dropped, changes never dropped. |
+| `tests/test_phone.py` | Phone calls without Twilio: only allowed numbers rung, unanswered and audio-less calls recorded, unsigned or unclaimed streams refused, nothing but the stream on the public port. |
 | `tests/test_gate.py` | Proves the confirmation gate blocks unconfirmed booking changes. |
 | `tests/test_mcp_client.py` | The MCP adapter against a real in-process MCP server: schemas, fail-closed "dangerous" decision, error mapping, unreachable server, wrong secret. |
 | `tests/test_mcp_live.py` | Against the running tool server (`make up`): the real tool list, and that a cancel without the gate's token is refused. |
@@ -565,6 +568,39 @@ text was generated". In a live call that's not the same as "heard". The reply's
 end marker only comes out of the speaker side after its audio has played, so
 the brain knows whether a readback finished. If it didn't, the booking is not
 confirmable, and "yes, cancel it" is refused. Verified with `make test-realtime`.
+
+### Flow 8 — The agent rings your phone
+
+```
+  Dashboard: "Call my phone" (+91…)
+      │  Platform API (checks login, remembers who placed the call)
+      ▼
+  AI service /v1/phone/calls ── number allow-listed? ── no ──► 403
+      │ yes
+      ├─ create the call row (channel "phone")
+      └─ Twilio REST: ring it; once answered, stream to
+             wss://<tunnel>/v1/phone/stream  + a one-time token
+      ▼
+  Your phone rings ─► you answer ─► Twilio opens the WebSocket
+      │   cloudflared tunnel ─► 127.0.0.1:8004 (the stream, nothing else)
+      ├─ X-Twilio-Signature valid?          no ─► refused (403)
+      ├─ "start": token ours, for this call SID, unused?   no ─► closed
+      ▼
+  The Flow 7 pipeline, on 8kHz μ-law audio (barge-in, gate and all)
+      │
+  Dashboard polls the call's saved turns: the transcript follows along
+```
+
+**Why a second port.** Twilio connects from the internet, but this service has
+no authentication of its own: anything that reaches `/v1/turn` can cancel
+bookings. So the stream gets its own app and port, and the tunnel only reaches
+that. Checked through the live tunnel: every other path is 404, an unsigned
+stream 403.
+
+**Why "the agent calls you".** A personal SIM can't hand its calls to software,
+an Indian Twilio number needs business KYC, and calls to India must come from
+outside India. So a US trial number rings a verified Indian mobile: incoming
+calls are free there, and the trial credit pays (~$0.05/min).
 
 ---
 

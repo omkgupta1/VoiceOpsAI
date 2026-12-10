@@ -23,7 +23,7 @@ WEB_DIR := services/web
 # node is installed via fnm, which is a shell function; call its binary directly.
 NODE_ENV_SETUP := export PATH="$$HOME/.local/share/fnm/aliases/default/bin:$$PATH"
 
-.PHONY: help doctor setup models up down restart ps logs psql redis clean nuke \
+.PHONY: tunnel help doctor setup models up down restart ps logs psql redis clean nuke \
         vendor traces grafana metrics test-trace \
         test test-unit test-integration test-load test-realtime lint lint-fix \
         migrate migrate-status seed reference db-reset chaos chaos-status chaos-off \
@@ -155,6 +155,10 @@ test-voice: ## Speak questions at the agent and check it hears and acts on them
 
 test-realtime: ## Phone the agent over WebRTC: hands-free turn + barge-in during a readback (needs make ai)
 	@cd $(AI_DIR) && uv run python test_realtime_call.py
+
+tunnel: ## Public URL for phone-call audio (cloudflared quick tunnel to the AI's phone port only)
+	@command -v cloudflared >/dev/null || { echo "  install it: brew install cloudflared"; exit 1; }
+	@cloudflared tunnel --no-autoupdate --protocol http2 --metrics 127.0.0.1:20241 --url http://127.0.0.1:8004
 
 web: ## Run the servicing dashboard
 	@cd $(WEB_DIR) && $(NODE_ENV_SETUP) && npm run dev

@@ -21,7 +21,9 @@ make doctor    # verify the whole toolchain
 
 Run the services with `make ai`, `make worker`, `make api` and `make web`, then
 open the dashboard's **Console** at http://localhost:3001/console: **Live call** to
-talk hands-free (interrupt the agent any time), or **Hold to talk**.
+talk hands-free (interrupt the agent any time), **Call my phone** to have the
+agent ring your phone (needs Twilio keys and `PHONE_ALLOWED_NUMBERS` in `.env`,
+plus `make tunnel`), or **Hold to talk**.
 
 Then open [the flight API docs](http://localhost:8002/docs),
 [pgweb](http://localhost:8081) and [RedisInsight](http://localhost:5540).

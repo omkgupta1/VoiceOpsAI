@@ -8,7 +8,8 @@ rates a phone line forces) differ:
     WebRTC rather than a WebSocket because the browser's echo cancellation
     works on WebRTC audio: without it the agent hears itself through the
     caller's speakers and "interrupts" its own replies.
-  * phone: Twilio Media Streams over a WebSocket, 8kHz μ-law (added later).
+  * phone: Twilio Media Streams over a WebSocket, 8kHz μ-law (`phone.py`).
+    Echo is the phone's problem there, and it handles it.
 """
 
 from __future__ import annotations
@@ -38,9 +39,15 @@ async def run_call(
     channel: str,
     audio_in_sample_rate: int | None = None,
     audio_out_sample_rate: int | None = None,
+    call_id: str | None = None,
 ) -> str:
-    """Run one call until the caller hangs up. Returns the call id."""
-    call_id = await persistence.create_call(channel=channel)
+    """
+    Run one call until the caller hangs up. Returns the call id.
+
+    `call_id` is given when the call row already exists: a phone call is
+    created when we dial, before anyone answers.
+    """
+    call_id = call_id or await persistence.create_call(channel=channel)
     metrics.realtime_events_total.labels(channel, "connected").inc()
     logger.info(f"call {call_id}: {channel} connected")
 

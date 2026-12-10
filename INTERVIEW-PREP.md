@@ -1263,12 +1263,12 @@ pulls the trace from Jaeger's API, and asserts it spans the services.
 
 ## 17. Testing and CI
 
-### 266 tests, 8 suites (was 253 before real-time calls, 202 / 7 before MCP, 131 / 6 before Dec 2026)
+### 289 tests, 8 suites (was 266 before phone calls, 253 before real-time calls, 202 / 7 before MCP, 131 / 6 before Dec 2026)
 | Suite | Count | Needs | Where |
 |---|---|---|---|
 | Queue unit (backoff 6, errors 13, models 4, propagation 4) | 27 | nothing | `packages/queue-py/tests/` |
 | Queue integration | 10 | **real Redis** | `test_queue.py` |
-| AI service (gate 11, flows 6, Groq LLM 14, fallback + degraded turns 19, Groq STT 9, MCP client 14, confirmation token 3, **real-time brain 13** + 4 live MCP integration) | 93 | unit: nothing (stub tools; MCP tested against an in-process server). Integration: `make up` | `services/ai/tests/` |
+| AI service (gate 11, flows 6, Groq LLM 14, fallback + degraded turns 19, Groq STT 9, MCP client 14, confirmation token 3, real-time brain 13, **phone calls 23** + 4 live MCP integration) | 116 | unit: nothing (stub tools; MCP tested against an in-process server). Integration: `make up` | `services/ai/tests/` |
 | **MCP tool server (Dec 2026)**: tool handlers + ID cleanup, token mint/verify, the 9 tools over real MCP in-process, bearer/Host/Origin over HTTP | 40 | nothing | `services/mcp-tools/tests/` |
 | **Flight service unit (Dec 2026)**: AirLabs parsing, status mapping, codeshares, key never leaks (body + tracing), error classification, local times | 29 | nothing (`httpx.MockTransport`) | `services/flight-mock/tests/test_airlabs.py` |
 | API RBAC matrix | 52 | nothing | `rbac.test.ts` (vitest) |
@@ -1330,7 +1330,7 @@ Philosophy (be ready to defend each):
 | **88 spans** in one trace, ~40s, 3 processes | Jaeger, confirmed cancel + 5 retries + requeue |
 | 5 max attempts, 60s visibility timeout, 1s scheduler tick, 0.1s poll, 4 workers | config |
 | 3 priorities, **3 Lua scripts**, 7 Redis key types | code |
-| **266 tests**, 8 suites (37 queue / 93 AI / 29 flight / 40 mcp-tools / 52 RBAC / 15 HTTP) | `make test`, Dec 2026 (after real-time calls) |
+| **289 tests**, 8 suites (37 queue / 116 AI / 29 flight / 40 mcp-tools / 52 RBAC / 15 HTTP) | `make test`, Dec 2026 (after phone calls) |
 | **Real-time call: ~3.5s from the end of your sentence to the agent's voice** (≈1.9s VAD end-of-turn + STT, ≈1.8s LLM + tools + first sentence of TTS); barge-in stops playback at once | `make test-realtime` event timings, Dec 2026 |
 | **MCP overhead +6.6ms per tool call** (11.9 vs 5.3ms median); fresh client per call (reused: 0.8ms but dies on server restart) | 40 calls each, Dec 2026 |
 | **Voice turn ~2–3s** on Groq (STT ~450ms + LLM ~1s + Piper TTS ~600ms) vs ~10s local; `make test-voice` 5/5 | Dec 2026 |
@@ -1451,6 +1451,9 @@ not knowing your own system. Items marked **(docs)** are already documented;
 29a. **Real-time latency ~3.5s** end of speech → agent voice. Levers: lower the VAD stop time / add Pipecat's smart-turn model, stream LLM tokens into TTS (our `run_turn` returns whole replies), a faster first TTS sentence.
 29b. **Real-time works on one machine / LAN only.** No STUN/TURN servers, so WebRTC can't cross NATs yet; deployment needs a TURN server (coturn) or a hosted one. WebRTC media also uses UDP ports on the AI host (DTLS-encrypted, and only the peer that did the authenticated signalling can connect).
 29c. **Who owns a call's `pc_id` is kept in the API's memory** (fine for one instance; Redis for several).
+29g. **⚠ Phone calls have never run against a real phone**: the Twilio trial blocks `<Stream>` and calls abroad. Needs a paid Twilio account (§26).
+29e. **Phone calls depend on a quick tunnel** whose URL changes on every start and which has no uptime promise. Fine for a demo; deployment uses a fixed public URL (`PHONE_PUBLIC_URL`) instead. Also: the trial plays a notice first, caps calls at 10 minutes and can only ring verified numbers.
+29f. **Which phone call is whose is kept in the API's and AI service's memory**, like 29c. A restart forgets calls in flight; Twilio's `TimeLimit` still ends them.
 29d. **Answers the caller talked over are not recorded** (by design: not heard, not persisted, so the gate state matches). The greeting isn't recorded either.
 25j. **⚠ History is prose only, so identifiers the model *worked out* get lost (open, found Dec 2026 in a live call).** STT heard "MUV as FPG"; the model correctly looked up MUVFPG; next turn "yes, cancel it" → the model asked for the reference again, because the history keeps what was said, not tool arguments, and the readback text didn't repeat the PNR. The gate state was right (MUVFPG was informed). Fix idea: keep a short "[looked up booking MUVFPG]" note on agent turns in the history, then re-run `make eval`.
 
@@ -2598,3 +2601,80 @@ else's call). Not verified by me: the dashboard UI in a real browser (Om tests i
 **Next: phone calls.** Same pipeline, a different transport (Twilio-style media
 stream over a WebSocket, 8kHz). Needs a phone provider account and a public
 `wss://` URL (a free tunnel for now). Waiting on Om's choice of provider.
+
+### 2026-12-10: Phone calls: the agent rings your phone (Twilio + Pipecat)
+
+**Decided by Om:** "the agent calls you". Om has an Indian SIM and asked if it
+could be used for free. It can't *be* the agent (a SIM can't hand calls to
+software; Android blocks call-audio capture), but it can *receive* the agent's
+call for free. A Twilio trial US number rings it, paid from trial credit.
+Calling India must come from a non-Indian number anyway (Twilio's India rules),
+and an Indian Twilio number needs business KYC.
+
+**What we built:**
+- **`app/realtime/phone.py`**: dial (allow-listed numbers only), follow the
+  ringing, then run the *same* Flow 7 pipeline on Twilio's 8kHz μ-law stream
+  (Pipecat's `FastAPIWebsocketTransport` + `TwilioFrameSerializer`). Barge-in
+  becomes Twilio's `clear` message; hanging up ends the pipeline.
+- **`app/realtime/twilio.py`**: place / check / hang up a call and request
+  signatures, in plain httpx (no Twilio SDK for three requests).
+- **API**: `/api/voice/phone/{status,calls,calls/:id,calls/:id/hangup}` with
+  `voice:use`; only the operator who placed a call can watch or hang it up.
+- **Dashboard**: a third Console mode, **Call my phone**: a number box, ringing
+  status, cancel / hang up, and the transcript (polled from saved turns, since
+  the audio is on your phone, not in the browser).
+- **`make tunnel`**: cloudflared quick tunnel (free, no account) to port 8004.
+  The service asks cloudflared's metrics endpoint for the URL at dial time, so
+  nothing to copy into `.env` when it changes.
+
+**Security (the part to talk about):** opening anything to the internet next to
+a service with no auth of its own.
+1. **Separate port, separate app.** The public stream is served by a tiny second
+   FastAPI app on 127.0.0.1:8004, started inside the AI process (shares its call
+   state). The tunnel only reaches that. Verified through the real tunnel:
+   `/`, `/health`, `/docs`, `/metrics`, `/v1/turn` are all 404.
+2. **Twilio's signature** (`X-Twilio-Signature`, HMAC-SHA1 with our auth token)
+   checked before the WebSocket is accepted: unsigned → 403.
+3. **One-time token per call**, passed as a Stream `<Parameter>`, must match the
+   call SID Twilio gave us and our account SID; spent on first use.
+4. **Allow-list of numbers** (`PHONE_ALLOWED_NUMBERS`): a login can't turn this
+   into a free dialler. Plus a concurrency cap and Twilio's `TimeLimit`.
+5. Numbers are masked (`+91•••••3210`) in logs, responses and the call record.
+
+**Faced → fixed:**
+- **A second uvicorn server in one process** would grab the signal handlers and
+  break Ctrl-C / `--reload`. → Subclass with `capture_signals` as a no-op, bind
+  the socket ourselves (a busy port logs an error instead of `sys.exit`), and
+  stop it in the lifespan. Verified: reloads rebind 8004 cleanly.
+- **cloudflared's QUIC connection failed** (`tls: no application protocol`)
+  several times before connecting; its own precheck suggested HTTP/2. → `make
+  tunnel` pins `--protocol http2`.
+- **No status webhook** (it'd be one more public endpoint): while ringing we ask
+  Twilio every 2s, so no-answer / busy / "answered but our audio never arrived"
+  (tunnel down) are each recorded, and a stuck call is hung up.
+- **First real dial refused:** "Invalid or disallowed parameters provided -
+  trial accounts have limited parameter access". We sent `Timeout` and
+  `TimeLimit`. → Send only To / From / Twiml; enforce the ring timeout in the
+  status-watcher (hang up → "no-answer") and the call length with our own timer
+  (hang up at `PHONE_MAX_CALL_SEC`). Also learned: on a trial the stream only
+  starts after the trial notice *and a key press*, so once Twilio reports the
+  call answered the watcher allows 45s more before calling it "no_audio".
+- **Still refused with only To / From / Twiml.** Read Twilio's trial page
+  (updated Sept 2026): trial outbound calls may only use Twilio's four demo
+  TwiML templates; `<Stream>` (and `<ConversationRelay>`) are blocked; and trial
+  calls must stay within your own country, so a US trial number can't ring India
+  anyway. **No code fix exists: phone calls need an upgraded (paid) Twilio
+  account.** The dashboard now says so (`PHONE_NEEDS_UPGRADE`) instead of
+  echoing Twilio's error. Lesson: read the provider's trial limits *before*
+  designing around the trial. I checked pricing and verified-number rules, not
+  which TwiML verbs a trial allows.
+- `quoteattr` picks single quotes when a value contains double quotes: the
+  TwiML test parses the XML instead of matching strings.
+
+**Verified:** 23 new unit tests; `make test` 8/8 (289), `make lint` clean;
+through the API with real logins (401 without, NUMBER_NOT_ALLOWED,
+NOT_YOUR_CALL for someone else's call); the tunnel exposes only the stream.
+**Not yet verified:** a real call to a real phone. Blocked by the Twilio trial
+(above); waiting on Om's decision: upgrade Twilio, or check the Student Pack
+(~2026-12-13) for telephony credit.
+

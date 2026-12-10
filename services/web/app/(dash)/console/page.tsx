@@ -1,7 +1,7 @@
 'use client';
 
 import { useEffect, useRef, useState } from 'react';
-import { api, type TurnResponse } from '@/lib/api';
+import { api, type PhoneCall, type PhoneStatus, type Turn, type TurnResponse } from '@/lib/api';
 import { RealtimeCall, type CallEvent } from '@/lib/realtime';
 import { ErrorNote, Panel, Pill, toneStyle, toneVar } from '@/lib/ui';
 
@@ -18,7 +18,38 @@ interface Entry {
   failed?: boolean;
 }
 
-type Mode = 'live' | 'hold';
+type Mode = 'live' | 'phone' | 'hold';
+
+const MODES: Record<Mode, string> = { live: 'Live call', phone: 'Call my phone', hold: 'Hold to talk' };
+
+/** Why a phone call ended, when that's worth saying. */
+const PHONE_OUTCOMES: Record<string, string> = {
+  'no-answer': "Nobody answered.",
+  busy: 'The line was busy.',
+  canceled: 'Call cancelled before it was answered.',
+  failed: 'Twilio could not connect the call.',
+  no_audio: "The call connected but its audio never reached the agent. Is `make tunnel` running?",
+  dial_failed: 'Twilio refused to place the call.',
+};
+
+/** A phone call's saved turns, as transcript cards. */
+function phoneEntries(turns: Turn[]): Entry[] {
+  return turns.map((turn) => turn.speaker.toUpperCase() === 'CUSTOMER'
+    ? { who: 'you' as const, text: turn.message }
+    : {
+      who: 'agent' as const,
+      text: turn.message,
+      turn: {
+        intent: turn.intent ?? '',
+        escalated: false,
+        awaiting_confirmation: false,
+        tool_calls: turn.tool_calls ?? [],
+        queued_jobs: [],
+        timings: { stt_ms: turn.stt_ms, llm_ms: turn.llm_ms, tts_ms: turn.tts_ms },
+        flow: { state: null },
+      } as TurnView,
+    });
+}
 type LiveState = 'idle' | 'connecting' | 'listening' | 'you' | 'agent';
 
 /** Suggested openers — the fastest way to see the agent do something real. */
@@ -40,6 +71,10 @@ export default function ConsolePage() {
   const [mode, setMode] = useState<Mode>('live');
   const [live, setLive] = useState<LiveState>('idle');
   const call = useRef<RealtimeCall | null>(null);
+  const [phone, setPhone] = useState<PhoneStatus | null>(null);
+  const [number, setNumber] = useState('');
+  const [phoneCall, setPhoneCall] = useState<PhoneCall | null>(null);
+  const phoneBusy = phoneCall !== null && phoneCall.state !== 'ended';
 
   const stream = useRef<MediaStream | null>(null);
   const recorder = useRef<MediaRecorder | null>(null);
@@ -62,6 +97,63 @@ export default function ConsolePage() {
   }, []);
 
   useEffect(() => { bottom.current?.scrollIntoView({ behavior: 'smooth' }); }, [entries]);
+
+  // ---------- Call my phone ----------
+
+  useEffect(() => {
+    if (mode !== 'phone') return;
+    setNumber((current) => current || localStorage.getItem('voiceops.phone') || '');
+    api.phoneStatus().then(setPhone).catch((caught) => setPhone({
+      enabled: false, reason: (caught as Error).message,
+    }));
+  }, [mode]);
+
+  /**
+   * Follow a phone call while it lasts. Nothing streams to the browser on a
+   * phone call (the audio is on your phone), so the transcript is read back
+   * from the saved turns.
+   */
+  useEffect(() => {
+    if (!phoneCall || phoneCall.state === 'ended') return;
+    const id = phoneCall.call_id;
+    const timer = setInterval(async () => {
+      try {
+        const [state, detail] = await Promise.all([api.phoneCall(id), api.call(id)]);
+        setEntries(phoneEntries(detail.conversation ?? []));
+        setPhoneCall(state);
+        if (state.state === 'ended' && state.outcome && PHONE_OUTCOMES[state.outcome]) {
+          setEntries((current) => [...current, { who: 'system', text: PHONE_OUTCOMES[state.outcome!] }]);
+        }
+      } catch (caught) {
+        setError(`Lost track of the phone call: ${(caught as Error).message}`);
+        setPhoneCall(null);
+      }
+    }, 1500);
+    return () => clearInterval(timer);
+  }, [phoneCall?.call_id, phoneCall?.state]);
+
+  async function dial() {
+    setError(null);
+    setEntries([]);
+    const to = number.trim();
+    localStorage.setItem('voiceops.phone', to);
+    try {
+      const placed = await api.phoneDial(to);
+      setPhoneCall(placed);
+      setCallId(placed.call_id);
+    } catch (caught) {
+      setError(`Could not ring ${to}: ${(caught as Error).message}`);
+    }
+  }
+
+  async function phoneHangUp() {
+    if (!phoneCall) return;
+    try {
+      setPhoneCall(await api.phoneHangUp(phoneCall.call_id));
+    } catch (caught) {
+      setError(`Could not hang up: ${(caught as Error).message}`);
+    }
+  }
 
   /**
    * Drives the level meter while recording.
@@ -219,15 +311,15 @@ export default function ConsolePage() {
       {error && <ErrorNote message={error} />}
 
       <div className="flex gap-1 rounded-xl border border-[var(--color-line)] p-1 text-sm w-fit">
-        {(['live', 'hold'] as const).map((option) => (
+        {(['live', 'phone', 'hold'] as const).map((option) => (
           <button
             key={option}
-            onClick={() => { if (live === 'idle') setMode(option); }}
-            disabled={live !== 'idle'}
+            onClick={() => { if (live === 'idle' && !phoneBusy) setMode(option); }}
+            disabled={live !== 'idle' || phoneBusy}
             className="rounded-lg px-3 py-1.5 transition disabled:cursor-not-allowed"
             style={mode === option ? toneStyle('accent', 0.16, 0.4) : { borderColor: 'transparent' }}
           >
-            {option === 'live' ? 'Live call' : 'Hold to talk'}
+            {MODES[option]}
           </button>
         ))}
       </div>
@@ -273,6 +365,49 @@ export default function ConsolePage() {
             Talk naturally: the agent answers when you pause, and stops if you talk over it.
             Headphones help.
           </p>
+        </Panel>
+      )}
+
+      {mode === 'phone' && (
+        <Panel index={0} accent={phoneBusy ? 'bad' : 'ok'}>
+          {phone && !phone.enabled ? (
+            <p className="text-sm text-[var(--color-muted)]">
+              Phone calls are off: {phone.reason}
+            </p>
+          ) : (
+            <>
+              <div className="flex gap-2">
+                <input
+                  value={number}
+                  onChange={(event) => setNumber(event.target.value)}
+                  disabled={phoneBusy}
+                  placeholder="+91 98765 43210"
+                  inputMode="tel"
+                  className="flex-1 rounded-xl border border-[var(--color-line)] bg-[var(--color-raised)] px-3.5 py-2.5 font-[family-name:var(--font-mono)] outline-none transition focus:border-[var(--color-accent)] disabled:opacity-60"
+                />
+                <button
+                  onClick={() => void (phoneBusy ? phoneHangUp() : dial())}
+                  disabled={!phone || (!phoneBusy && !number.trim())}
+                  className={`rounded-xl border px-4 py-2.5 font-medium transition disabled:opacity-40 ${phoneBusy ? 'halo' : ''}`}
+                  style={phoneBusy
+                    ? { ...toneStyle('bad', 0.16), color: 'var(--color-ink)' }
+                    : toneStyle('ok', 0.12, 0.4)}
+                >
+                  {!phoneBusy ? '☎ Call my phone'
+                    : phoneCall?.state === 'in_call' ? 'Hang up'
+                    : 'Cancel'}
+                </button>
+              </div>
+              <p className="mt-3 text-center text-xs text-[var(--color-muted)]">
+                {phoneCall?.state === 'dialling' ? `Calling ${phoneCall.to}…`
+                  : phoneCall?.state === 'ringing' ? `Ringing ${phoneCall.to}: pick up your phone`
+                  : phoneCall?.state === 'in_call' ? 'On the phone with the agent. The transcript follows below.'
+                  : `The agent rings your phone from a US number. Only ${
+                    phone?.numbers?.join(', ') || 'allowed numbers'} can be called. On a Twilio `
+                    + 'trial, a short notice plays first: press any key to continue.'}
+              </p>
+            </>
+          )}
         </Panel>
       )}
 

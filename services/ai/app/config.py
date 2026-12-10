@@ -69,6 +69,28 @@ class Settings(BaseSettings):
     # The tool list is fetched at startup; the tool server may still be booting.
     mcp_startup_attempts: int = 10
 
+    # ---------- Phone calls (Twilio) ----------
+    # All three set turns phone calls on. Put them in .env, never in code.
+    twilio_account_sid: str = ""
+    twilio_auth_token: str = ""
+    twilio_from_number: str = ""
+    # The only numbers the agent will ring, comma-separated, in +<country><number>
+    # form. A trial account can only ring verified numbers anyway; this makes
+    # sure a paid one can't be turned into a free dialler for anyone with a login.
+    phone_allowed_numbers: str = ""
+    # Twilio streams the call's audio to a public wss:// URL. The service that
+    # takes it listens here, on loopback, separate from everything else; a
+    # tunnel (`make tunnel`) exposes this port and nothing more.
+    phone_port: int = 8004
+    # The tunnel's public https:// URL. Empty: ask cloudflared's quick tunnel
+    # for it at dial time (its URL changes on every start).
+    phone_public_url: str = ""
+    phone_tunnel_metrics_url: str = "http://127.0.0.1:20241"
+    phone_ring_timeout_sec: int = 30
+    # Twilio's trial ends calls at 10 minutes regardless.
+    phone_max_call_sec: int = 600
+    phone_max_concurrent: int = 2
+
     # ---------- Orchestration ----------
     # Cap on tool-calling round trips within one turn. Without it, a model that
     # keeps requesting tools loops until something else times out.

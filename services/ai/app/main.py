@@ -32,6 +32,7 @@ from app.config import settings
 from app.core import persistence, queue
 from app.flows.loader import load_flows
 from app.providers.registry import active
+from app.realtime import phone
 from app.realtime import routes as realtime
 from app.tools.base import registry
 from app.tools.mcp import load_tools_at_startup
@@ -75,7 +76,9 @@ async def lifespan(app: FastAPI):
     _validate_flows()
     await persistence.open_pool()
     await queue.open_client()
+    await phone.start()
     yield
+    await phone.shutdown()
     await realtime.shutdown()
     await queue.close_client()
     await persistence.close_pool()
@@ -129,6 +132,7 @@ async def health() -> dict:
 
 app.include_router(router)
 app.include_router(realtime.router)
+app.include_router(phone.router)
 
 
 if __name__ == "__main__":

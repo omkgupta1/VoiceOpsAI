@@ -20,14 +20,14 @@ const AI = config.aiServiceUrl.replace(/\/$/, '');
 async function forward(
   request: FastifyRequest,
   path: string,
-  init: { body: string | Buffer; contentType: string; method?: 'POST' | 'PATCH' },
+  init: { body?: string | Buffer; contentType?: string; method?: 'GET' | 'POST' | 'PATCH' },
 ): Promise<{ status: number; body: unknown }> {
   const user = request.user as TokenPayload;
   try {
     const response = await fetch(`${AI}${path}`, {
       method: init.method ?? 'POST',
       headers: {
-        'content-type': init.contentType,
+        ...(init.contentType ? { 'content-type': init.contentType } : {}),
         // Carried through so a turn in the AI service's logs can be tied back to
         // the operator who made it.
         'x-voiceops-user': user.sub,
@@ -64,6 +64,20 @@ async function forward(
  */
 const realtimeOwners = new Map<string, string>();
 const MAX_TRACKED_CALLS = 1000;
+
+/**
+ * Which operator started each phone call, so only they can watch or hang it up.
+ * Same trade-offs as `realtimeOwners`.
+ */
+const phoneOwners = new Map<string, string>();
+
+function remember(owners: Map<string, string>, key: string, owner: string) {
+  if (owners.size >= MAX_TRACKED_CALLS) {
+    // Oldest first: Map iterates in insertion order.
+    owners.delete(owners.keys().next().value as string);
+  }
+  owners.set(key, owner);
+}
 
 function forbidden(reply: import('fastify').FastifyReply) {
   return reply.code(403).send({
@@ -118,13 +132,7 @@ export async function voiceRoutes(app: FastifyInstance): Promise<void> {
       contentType: 'application/json',
     });
     const pcId = (body as { pc_id?: string } | null)?.pc_id;
-    if (status === 200 && pcId) {
-      if (realtimeOwners.size >= MAX_TRACKED_CALLS) {
-        // Oldest first: Map iterates in insertion order.
-        realtimeOwners.delete(realtimeOwners.keys().next().value as string);
-      }
-      realtimeOwners.set(pcId, user.sub);
-    }
+    if (status === 200 && pcId) remember(realtimeOwners, pcId, user.sub);
     return reply.code(status).send(body);
   });
 
@@ -139,6 +147,50 @@ export async function voiceRoutes(app: FastifyInstance): Promise<void> {
       contentType: 'application/json',
       method: 'PATCH',
     });
+    return reply.code(status).send(body);
+  });
+
+  // ---- Phone calls: the agent rings a verified number through Twilio ----
+
+  app.get('/api/voice/phone/status', { preHandler: requires('voice:use') }, async (request, reply) => {
+    const { status, body } = await forward(request, '/v1/phone/status', { method: 'GET' });
+    return reply.code(status).send(body);
+  });
+
+  app.post('/api/voice/phone/calls', { preHandler: requires('voice:use') }, async (request, reply) => {
+    const user = request.user as TokenPayload;
+    const { to } = (request.body ?? {}) as { to?: unknown };
+    if (typeof to !== 'string' || !to.trim()) {
+      return reply.code(400).send({
+        error: { code: 'INVALID_NUMBER', message: 'Say which number to ring', retryable: false },
+      });
+    }
+    const { status, body } = await forward(request, '/v1/phone/calls', {
+      body: JSON.stringify({ to }),
+      contentType: 'application/json',
+    });
+    const callId = (body as { call_id?: string } | null)?.call_id;
+    if (status === 200 && callId) remember(phoneOwners, callId, user.sub);
+    return reply.code(status).send(body);
+  });
+
+  app.get('/api/voice/phone/calls/:id', { preHandler: requires('voice:use') }, async (request, reply) => {
+    const user = request.user as TokenPayload;
+    const { id } = request.params as { id: string };
+    if (phoneOwners.get(id) !== user.sub) return forbidden(reply);
+    const { status, body } = await forward(request, `/v1/phone/calls/${encodeURIComponent(id)}`, {
+      method: 'GET',
+    });
+    return reply.code(status).send(body);
+  });
+
+  app.post('/api/voice/phone/calls/:id/hangup', { preHandler: requires('voice:use') }, async (request, reply) => {
+    const user = request.user as TokenPayload;
+    const { id } = request.params as { id: string };
+    if (phoneOwners.get(id) !== user.sub) return forbidden(reply);
+    const { status, body } = await forward(
+      request, `/v1/phone/calls/${encodeURIComponent(id)}/hangup`, { method: 'POST' },
+    );
     return reply.code(status).send(body);
   });
 }
