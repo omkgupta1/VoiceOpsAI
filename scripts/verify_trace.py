@@ -28,6 +28,11 @@ import httpx
 
 ROOT = Path(__file__).resolve().parent.parent
 
+# mcp-tools sits between ai and flight-mock. Its spans join the trace through the
+# W3C context the MCP SDK carries in each request's `_meta` (its HTTP client,
+# httpx2, is not auto-instrumented), so a missing mcp-tools means that broke.
+EXPECTED_SERVICES = ("api", "ai", "mcp-tools", "flight-mock")
+
 GREEN, RED, YELLOW, DIM, RESET = "\033[32m", "\033[31m", "\033[33m", "\033[2m", "\033[0m"
 
 
@@ -96,6 +101,7 @@ async def main() -> int:
         # interval, which is flaky in exactly one direction.
         print(f"{DIM}Waiting for spans to reach Jaeger…{RESET}\n")
         spans: list[dict] = []
+        processes: dict = {}
         for _ in range(30):
             await asyncio.sleep(1.0)
             try:
@@ -104,7 +110,12 @@ async def main() -> int:
                 if data:
                     spans = data[0].get("spans", [])
                     processes = data[0].get("processes", {})
-                    if len(spans) > 3:
+                    # Each service exports on its own schedule, so the trace
+                    # fills in piece by piece. Stopping at the first spans
+                    # reported whichever services happened to flush last as
+                    # missing; wait for all of them (or give up at 30s).
+                    seen = {p.get("serviceName") for p in processes.values()}
+                    if set(EXPECTED_SERVICES) <= seen:
                         break
             except Exception:  # noqa: S112
                 # Jaeger may still be starting, or the trace may not have been
@@ -126,7 +137,7 @@ async def main() -> int:
         ok(f"{len(spans)} spans in one trace")
 
         failures = 0
-        for service in ("api", "ai", "flight-mock"):
+        for service in EXPECTED_SERVICES:
             if service in services:
                 ok(f"{service} appears in the trace")
             else:

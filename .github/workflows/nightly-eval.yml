@@ -86,11 +86,20 @@ jobs:
           uv run scripts/load_reference.py
           uv run scripts/seed.py
 
-      - name: Start the flight service
+      - name: Start the flight service and the MCP tool server
+        # The eval reads the tool list from mcp-tools, exactly as the app does.
+        # Its two secrets only need to match between the two processes on this
+        # runner, so they are generated fresh and masked.
         if: steps.key.outputs.present == 'true'
         run: |
+          for name in MCP_AUTH_TOKEN TOOLS_CONFIRMATION_SECRET; do
+            value="$(python3 -c 'import secrets; print(secrets.token_urlsafe(32))')"
+            echo "::add-mask::$value"
+            echo "$name=$value" >> "$GITHUB_ENV"
+            export "$name=$value"
+          done
           make vendor
-          docker compose up -d --wait flight-mock
+          docker compose up -d --wait flight-mock mcp-tools
 
       - name: Run the eval
         if: steps.key.outputs.present == 'true'

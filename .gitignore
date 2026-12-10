@@ -42,3 +42,4 @@ tmp/
 audio-out/
 data/reference/
 services/flight-mock/vendor/
+services/mcp-tools/vendor/

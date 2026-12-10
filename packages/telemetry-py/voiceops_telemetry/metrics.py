@@ -71,6 +71,15 @@ confirmation_gate_total = Counter(
     ["reason"],
 )
 
+# Should stay at zero. The AI service only sends what its gate approved, so a
+# refusal here means a misconfigured secret — or something other than the AI
+# service calling the tool server.
+mcp_refused_total = Counter(
+    "voiceops_mcp_refused_total",
+    "Requests the MCP tool server refused, by reason.",
+    ["reason"],  # unauthorized | confirmation_required | invalid_arguments
+)
+
 # ---------------------------------------------------------------- queue
 
 queue_depth = Gauge(
@@ -188,6 +197,7 @@ __all__ = [
     "job_backoff_seconds",
     "job_duration_seconds",
     "jobs_total",
+    "mcp_refused_total",
     "queue_depth",
     "serve",
     "tool_calls_total",

@@ -30,6 +30,11 @@ scrape_configs:
       - targets: ["flight-mock:8002"]
         labels: { service: flight-mock }
 
+  - job_name: mcp-tools
+    static_configs:
+      - targets: ["mcp-tools:8003"]
+        labels: { service: mcp-tools }
+
   - job_name: prometheus
     static_configs:
       - targets: ["localhost:9090"]

@@ -84,8 +84,14 @@ def _instrument_libraries() -> None:
             pass
 
 
-def instrument_fastapi(app: Any) -> None:
-    """Server spans for every request, plus the route template as the span name."""
+def instrument_fastapi(app: Any, *, exclude: tuple[str, ...] = ()) -> None:
+    """
+    Server spans for every request, plus the route template as the span name.
+
+    `exclude` adds paths with no useful HTTP span of their own: the MCP endpoint
+    arrives without trace headers (its client is not instrumented) and the SDK
+    opens a correctly-parented span from the message's `_meta` instead.
+    """
     from opentelemetry.instrumentation.fastapi import FastAPIInstrumentor
 
     # /health and /metrics are polled constantly and would drown the traces of
@@ -94,7 +100,9 @@ def instrument_fastapi(app: Any) -> None:
     # Suppressed rather than logged: a service that refuses to start because its
     # tracing failed is worse than one that starts untraced.
     with suppress(Exception):
-        FastAPIInstrumentor.instrument_app(app, excluded_urls="health,metrics")
+        FastAPIInstrumentor.instrument_app(
+            app, excluded_urls=",".join(("health", "metrics", *exclude))
+        )
 
 
 def tracer(name: str) -> trace.Tracer:

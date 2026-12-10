@@ -173,8 +173,9 @@ Platform API (Node/Fastify :3000)  ── the ONLY public entry point
    ├──► Redis :6379        (enqueue, inspect, requeue — producer half only)
    └──► AI service (FastAPI, 127.0.0.1:8000 — loopback only, no auth of its own)
            ├─ STT  (whisper.cpp via ffmpeg)
-           ├─ LLM  (Ollama) ⇄ tools ──► Flight service (FastAPI :8002, in Docker, chaos-injectable) ──► Postgres
-           │                                     └──► NOAA / OpenSky (cached)
+           ├─ LLM  (Groq) ⇄ tools ──MCP──► MCP tool server (127.0.0.1:8003, in Docker; bearer + gate-signed tokens)
+           │                                     └──► Flight service (FastAPI :8002, in Docker, chaos-injectable) ──► Postgres
+           │                                            └──► NOAA / OpenSky / AirLabs (cached)
            ├─ TTS  (Piper)
            ├─ persists every turn ──► Postgres
            └─ on confirmed+transient failure ──► Redis queue
@@ -544,6 +545,15 @@ trade for an irreversible action, and it's what a human agent does.
 that **already passed the gate**. That's why the worker may call the flight
 service directly: re-running it honours consent rather than bypassing it. An
 "execute any tool" endpoint for the worker would be a hole through the gate.
+
+**Since MCP (Dec 2026), the gate's decision travels with the call.** When the
+gate lets a cancel/reschedule through, it signs a token (HMAC-SHA256 over
+`tool | PNR | expiry`, valid 60s, separate key from the bearer secret) and sends
+it in the MCP request's `_meta`. The tool server verifies it before touching the
+flight service. Before MCP the gate and the tools were one process, so nothing
+could skip the gate; once the tools sat behind a port, anything that reached the
+port could. The token closes that. Same tests guard both copies of the token
+code (a literal known-answer token + a byte-for-byte comparison).
 
 **Weaknesses of the gate (know these, see §19):** it doesn't verify the caller
 *owns* the booking; the informed-set match uses `.upper()` on raw arguments
@@ -1253,12 +1263,13 @@ pulls the trace from Jaeger's API, and asserts it spans the services.
 
 ## 17. Testing and CI
 
-### 202 tests, 7 suites (was 131 / 6 before Dec 2026)
+### 253 tests, 8 suites (was 202 / 7 before MCP, 131 / 6 before Dec 2026)
 | Suite | Count | Needs | Where |
 |---|---|---|---|
 | Queue unit (backoff 6, errors 13, models 4, propagation 4) | 27 | nothing | `packages/queue-py/tests/` |
 | Queue integration | 10 | **real Redis** | `test_queue.py` |
-| AI service (gate 8, tools 13, flows 6, **Groq LLM 14, fallback + degraded turns 19, Groq STT 9**) | 69 | nothing (1 gate test marked integration; Groq via `httpx.MockTransport`) | `services/ai/tests/` |
+| AI service (gate 11, flows 6, Groq LLM 14, fallback + degraded turns 19, Groq STT 9, **MCP client 14, confirmation token 3** + **4 live MCP integration**) | 80 | unit: nothing (stub tools; MCP tested against an in-process server). Integration: `make up` | `services/ai/tests/` |
+| **MCP tool server (Dec 2026)**: tool handlers + ID cleanup, token mint/verify, the 9 tools over real MCP in-process, bearer/Host/Origin over HTTP | 40 | nothing | `services/mcp-tools/tests/` |
 | **Flight service unit (Dec 2026)**: AirLabs parsing, status mapping, codeshares, key never leaks (body + tracing), error classification, local times | 29 | nothing (`httpx.MockTransport`) | `services/flight-mock/tests/test_airlabs.py` |
 | API RBAC matrix | 52 | nothing | `rbac.test.ts` (vitest) |
 | API HTTP lifecycle | 15 | Postgres + Redis | `app.integration.test.ts` via `app.inject()` |
@@ -1282,15 +1293,15 @@ Philosophy (be ready to defend each):
 | Job | Does |
 |---|---|
 | `lint` | `ruff check` (Python) + `tsc --noEmit` for API and web |
-| `unit` | queue `-m "not integration"`, AI `-m "not integration and not model"`, RBAC vitest |
+| `unit` | queue `-m "not integration"`, AI `-m "not integration and not model"`, **mcp-tools (after `make vendor`)**, RBAC vitest |
 | `integration` | **GitHub service containers** Postgres 16 + Redis 7 → migrate, load reference (cached), seed → queue tests, API tests → **migrate twice** (idempotency/checksum) |
-| `build` | `make vendor` → build the flight-service Docker image (buildx, GHA cache) → `next build` → `docker compose config` |
+| `build` | `make vendor` → build the flight-service **and mcp-tools** Docker images (buildx, GHA cache) → `next build` → `docker compose config` (with placeholder MCP secrets, since compose now *requires* them) |
 
 - **Service containers vs testcontainers:** ready in ~5s; testcontainers adds
   20–30s per run for portability this repo doesn't need.
 - **Nightly eval** (`nightly-eval.yml`, 03:00 UTC): Groq `openai/gpt-oss-120b`
   (pinned with `GROQ_LLM_MODEL`; it was "Groq 70B", a model that no longer
-  exists), `--mode compare --runs 3` ≈ 138 requests / ~115k tokens, starts flight-mock via compose, writes the result to the step
+  exists), `--mode compare --runs 3` ≈ 138 requests / ~115k tokens, starts flight-mock **and mcp-tools** via compose (fresh masked MCP secrets per run; the eval loads its tool list over MCP), writes the result to the step
   summary + an artifact. **Informational** (never blocks a merge). **Skips** if
   `GROQ_API_KEY` is absent (no red X on forks).
 - **Load test** (k6, `tests/load/voice.js`): read scenario ramps 1 → 10 → 30 VUs
@@ -1319,7 +1330,8 @@ Philosophy (be ready to defend each):
 | **88 spans** in one trace, ~40s, 3 processes | Jaeger, confirmed cancel + 5 retries + requeue |
 | 5 max attempts, 60s visibility timeout, 1s scheduler tick, 0.1s poll, 4 workers | config |
 | 3 priorities, **3 Lua scripts**, 7 Redis key types | code |
-| **202 tests**, 7 suites (37 queue / 69 AI / 29 flight / 52 RBAC / 15 HTTP) | `make test`, Dec 2026 |
+| **253 tests**, 8 suites (37 queue / 80 AI / 29 flight / 40 mcp-tools / 52 RBAC / 15 HTTP) | `make test`, Dec 2026 (after MCP) |
+| **MCP overhead +6.6ms per tool call** (11.9 vs 5.3ms median); fresh client per call (reused: 0.8ms but dies on server restart) | 40 calls each, Dec 2026 |
 | **Voice turn ~2–3s** on Groq (STT ~450ms + LLM ~1s + Piper TTS ~600ms) vs ~10s local; `make test-voice` 5/5 | Dec 2026 |
 | STT identifiers intact (12 Piper phrases × 3): v3 18/36, **v3 + prompt 27/36**, turbo + prompt 21/36 | Dec 2026 |
 | 9 tools (2 mutating), 5 flow states, 4 roles × 10 permissions | code |
@@ -1371,6 +1383,8 @@ not knowing your own system. Items marked **(docs)** are already documented;
 8. **The gate's PNR match** uses `.upper()` on raw arguments, not the full
    normaliser, so `"UYO 57P"` vs `"UYO57P"` won't match. It fails **safe** (blocks), but it's inconsistent.
 9. **Single shared seed password** (dev only).
+9a. **MCP secrets are static and shared (Dec 2026).** One bearer secret and one signing key, in `.env`, shared by ai and mcp-tools; no rotation, no per-caller identity. Fine for two services on one private network; for more callers → mTLS or per-client tokens, and a key-ID in the token so keys can rotate. **Option (b)** (external access) would use OAuth 2.1; see §21.
+9b. **The worker bypasses MCP (by design).** Retries of a confirmed cancel/reschedule call the flight service directly, not mcp-tools. Consent was already given during the call, and MCP is the boundary between the *LLM* and its tools; the worker isn't an LLM. But it means two code paths change bookings.
 
 ### Queue
 10. **Poison-pill jobs (code).** `reap` doesn't check `max_attempts`, and `nack`
@@ -1427,7 +1441,8 @@ not knowing your own system. Items marked **(docs)** are already documented;
 25g. **⚠ The `escalated` state makes things up (open).** It offers no tools, but the bot keeps answering. Seen live: after escalating, "what other flights can I move to?" → "IX1265 at 12:15 pm or IX1270 at 6:45 pm" with **no tool call**. Fix idea: once escalated, don't call the model; reply with a fixed "a colleague is joining" line.
 25h. **⚠ The flow doesn't follow a topic change out of `choosing_flight` (open).** That state has no status/weather/refund tools, and nothing moves the call back to `identify`, so "is AI2943 on time?" → "I don't have the status" (seen live, twice). The YAML comment says off-state questions are "answered on the next turn from identify", but no transition does that.
 25b. **The model expanded airport codes itself** and got them wrong (CCU → "Cochin", then "Coimbatore"; CCU is Kolkata). Fixed in Dec 2026 by returning `origin_city`/`destination_city` from the airports table.
-25c. **AI service DB pool has no connection health check:** after a Postgres restart the first request gets a dead pooled connection → `AdminShutdown` → HTTP 500 (seen Dec 2026). Fix: `check=AsyncConnectionPool.check_connection` on the pool.
+25c. **AI service DB pool has no connection health check:** after a Postgres restart the first request gets a dead pooled connection → `AdminShutdown` → HTTP 500 (seen Dec 2026, **seen again during the MCP work** when compose restarted Postgres). Fix: `check=AsyncConnectionPool.check_connection` on the pool.
+25i. **⚠ A booking reference that starts with an English word is misheard (open, found Dec 2026).** Spoken "AS34ZZ" → Whisper writes "as 34ZZ", and the model either asks again or looks up "34ZZ". Failed `make test-voice` 2/2 runs (4/5 overall), only because that PNR happened to be one of the two the test picks (next departures). Not MCP-related: the model never called a tool. Same family as §20 #4. Fix ideas: a PNR-shaped regex over the transcript ("as 34ZZ" → "AS34ZZ" when it makes 6 chars), or ask for spelled references.
 26. Coordinates read aloud as raw lat/lon.
 27. History: the last 20 turns only, prose only.
 28. The eval is small (23 cases), first-tool-only, with hand-written (not replayed) history.
@@ -1577,6 +1592,16 @@ manager; audio to S3 (return a URL instead of base64); trace sampling (tail
 sampling to keep errors); Loki for logs; alerts on DLQ depth, gate blocks and
 error rates; httpOnly cookie auth; rate limiting; per-call ownership checks;
 customer identity verification.
+
+**Future plan: MCP option (b), external read-only access for staff (not built).**
+Today (option a) MCP is purely internal: one client (the AI service), loopback
+only, shared secret. Option (b) would let *staff* use the same tool server from
+an MCP client such as Claude Desktop, e.g. "what's the status of booking X?".
+- **Separate server/endpoint, read-only tools only.** `cancel_booking`/`reschedule_booking` are never exposed; changes stay behind the voice flow's gate.
+- **OAuth 2.1** (what the MCP spec requires for remote HTTP servers): PKCE, protected-resource metadata, short-lived tokens with audience = this server. Free options: proxy GitHub/Google OAuth (the FastMCP-style pattern), a hosted free tier (WorkOS AuthKit / Auth0 / Stytch), or self-hosted Keycloak / Zitadel. No cost for the protocol or SDK.
+- **Map the OAuth identity (email) to the existing `users` + roles**, so the RBAC from §13 decides who sees what; unknown emails get nothing.
+- **Mask PII** in results (names, phone numbers), per-user rate limits, an audit log of every call.
+- Needs a public HTTPS URL, so it waits for deployment (§26, paused for the Student Pack).
 
 **Q: Multi-tenant / more flows?** Flows are YAML, so a new flow is a file. The
 validation at startup catches dead ends. Tool descriptions carry the guidance.
@@ -1753,6 +1778,34 @@ logging filter, Pino mixin) and the `x-trace-id` response header.
 calling. A public `/v1/turn` would bypass auth. It binds loopback; the API is
 the front door. (Phase 8 closed a hole: it used to bind `0.0.0.0` and serve a
 public page.)
+
+**Q: Why put an MCP layer between the LLM and the tools?** (Dec 2026)
+The tools became a separate service with a standard protocol: any MCP client
+can discover them (names, descriptions, JSON schemas, read-only/destructive
+annotations) and call them, and the tool server can be deployed, scaled and
+restarted on its own. Cost measured: **+6.6ms per tool call** (11.9 vs 5.3ms
+median), under 1% of a ~1s turn. Eval unchanged at **23/23**, because the tool
+descriptions are byte-identical (checked by diffing the old and MCP-loaded specs).
+
+**Q: Doesn't that open your tools to anyone?** That was the real design
+question. Layers: loopback-only port → bearer secret (constant-time compare,
+401) → `Host` allow-list (421, DNS rebinding) → any browser `Origin` refused
+(403) → unknown arguments refused → and **cancel/reschedule need a
+confirmation token signed by the gate**: HMAC over tool + booking + expiry,
+60 seconds. Verified live: no token, forged, other booking's and expired
+tokens are all refused *before* the flight service is called. A refusal
+counter (`voiceops_mcp_refused_total`) should stay at zero.
+
+**Q: Why does the AI service decide which tools are dangerous, not the server's annotations?**
+The gate is the AI service's safety property; it can't depend on another
+service saying "read-only". A tool counts as read-only only if it's on the AI's
+own list **and** the server marks it read-only. Anything new is gated. Fail closed.
+
+**Q: Why a new MCP client per call when reusing one is 7× faster?** Measured
+0.8 vs 5.5ms, but a reused session **dies permanently** when the tool server
+restarts ("Connection closed", and a `CancelledError` leaked into the caller).
+5ms against a 1-second turn is the cheap side of that trade. Verified: rebuilt
+the tool server under a running AI service, next turn worked.
 
 **Q: Explain your RBAC.** → §13 table; why a table; 401 vs 403; the hand-written test expectation.
 
@@ -2339,3 +2392,95 @@ before the rsync. This also fixes the nightly eval, which runs `make vendor` too
 - The Node 20 deprecation warnings are warnings, not failures.
 
 CI turns green once this is committed and pushed.
+
+### 2026-12-10: MCP layer between the LLM and its tools (option a: internal only)
+
+**Why:** Om asked whether an MCP layer could sit between the LLM and the tools.
+We discussed it first (free: the protocol and SDK cost nothing; no extra paid
+server), then the real question, *"doesn't that let anyone call our tools?"*,
+and chose **option (a): internal MCP only**. **Option (b)** (external read-only
+access for staff via OAuth 2.1) is written up as a **future plan** in §21.
+
+**What we built:**
+- **New service `services/mcp-tools/`** (port 8003, Docker, `127.0.0.1` only):
+  the 9 tools as an MCP server (Python `mcp` SDK 2.3, Streamable HTTP, stateless,
+  JSON responses). Handlers moved verbatim from the AI service; descriptions
+  copied **by syntax tree** into `catalog.py` so the model reads the same text.
+- **AI service is now an MCP client** (`app/tools/mcp.py`): loads the tool list
+  at startup (retries while mcp-tools boots, refuses to start if it never
+  answers), calls each tool over MCP. `app/tools/flight.py` and `test_tools.py`
+  were removed (their tests moved to mcp-tools).
+- **Security, in layers:**
+  1. Port bound to loopback; never public.
+  2. Bearer secret on every `/mcp` request (constant-time compare → 401).
+  3. `Host` allow-list → 421 (DNS rebinding); any `Origin` header → 403.
+  4. Unknown arguments refused before any handler runs.
+  5. **Gate-signed confirmation token** for cancel/reschedule (§6), checked before the flight service is called.
+  6. The AI service decides "dangerous" itself (its own list AND the server's read-only annotation; unknown tools are gated). Fail closed.
+  7. Both secrets required: mcp-tools exits and compose refuses to start without them. Generated into `.env` (never printed); `.env.example` documents them.
+  8. `voiceops_mcp_refused_total{reason}`: should always be zero.
+- **Wiring:** docker-compose service, Prometheus target, `make vendor` for both
+  services (one loop), ruff + `.gitignore` for the new `vendor/`, `make test`
+  gained an 8th suite, CI runs the mcp-tools tests and builds its image, the
+  nightly eval starts mcp-tools with fresh masked secrets, and `make test-trace`
+  now expects 4 services.
+
+**Faced → fixed:**
+- **The MCP SDK is v2, and the docs/examples online are v1.** `FastMCP` is now
+  `MCPServer`, the client is `mcp.Client`, types live in `mcp_types`. Fixed by
+  reading the installed source and prototyping in a scratch project before writing anything.
+- **A reused MCP client dies for good when the server restarts** ("Connection
+  closed", plus a `CancelledError` leaking into the caller). → **A fresh client
+  per call.** Measured 5.5 vs 0.8ms; the safe side wins. Verified live by rebuilding
+  mcp-tools under a running AI service.
+- **The MCP client uses `httpx2`, which our OpenTelemetry setup doesn't
+  instrument**, so there's no `traceparent` header. It turned out the SDK puts
+  W3C trace context **inside the MCP request** (`_meta`) and the server's
+  default middleware reads it. Verified in Jaeger: **one trace api → ai → mcp-tools
+  → flight-mock** (33 spans). Excluded `/mcp` from the HTTP auto-instrumentation
+  so it doesn't create a second, orphan trace.
+- **Pydantic adds `"title"` to every schema** ("Pnr"). Stripped on the client
+  (the keyword only; a *property* called `title` survives, tested). After that, the
+  specs loaded over MCP are **byte-identical** to the old in-process ones (diffed).
+- **Unknown arguments were silently dropped** by validation → `ArgumentGuard`
+  middleware raises `INVALID_PARAMS`, mapped to `INVALID_ARGUMENTS` on the client.
+- **`retryable` must survive the hop** (the retry queue depends on it) → results
+  travel as structured content `{ok, data | error_code, message, retryable}`.
+  Network failures map to `TOOLS_UNAVAILABLE` / `TOOLS_TIMEOUT` (retryable, so
+  a confirmed change gets queued, not lost); a refused secret → `TOOLS_ERROR`
+  (not retryable: retrying a misconfiguration can't fix it).
+- **The token code exists twice** (ai signs, mcp-tools verifies). Guarded by a
+  literal known-answer token in both suites *and* a byte-for-byte comparison
+  test, so the copies can't drift.
+- **Unit tests needed the network before** (a cancel "ran" against whatever was
+  on :8002). Now stub tools; the "failed lookup isn't confirmable" test went
+  from integration to unit. Three new gate tests: the approved change carries a
+  token valid only for that tool + booking; a blocked change never reaches the
+  tool; read-only calls carry no token.
+- **Test noise:** OTel tried to export to `localhost:4318` in unit tests → `OTEL_SDK_DISABLED=true` in both conftests.
+- **CI's compose check would have broken** (secrets now required with `:?`) → placeholder values in that step.
+- **`make test-trace` reported services "missing"** that were actually there:
+  it stopped polling at the first spans, before slower exporters flushed. Now
+  it waits until every expected service appears.
+- **The container kept the old telemetry package** after I added the refusal
+  metric → it's copied in at build time, so a `restart` isn't enough; `--build`.
+- **The AI log printed 3 lines per tool call** (httpx2 at INFO: discover, call,
+  and a `tools/list` the SDK sends to validate output schemas) → httpx2 set to WARNING.
+- A live check that pointed forged tokens at a *real* booking was blocked by my
+  own safety check; redone against a reference that doesn't exist. A
+  `CONFIRMATION_REQUIRED` (not `BOOKING_NOT_FOUND`) proves the token was checked
+  first, and nothing could be changed either way. The integration tests do the same.
+
+**Verified:**
+- `make test` **8/8 suites, 253 tests**; `make lint` clean; compose config valid.
+- Live conversation: lookup → readback → "yes, cancel it" → cancelled in Postgres, ~1–1.5s per turn.
+- Live refusals: no token / forged / other booking's / expired → refused; valid → reaches the flight service; extra argument → `INVALID_ARGUMENTS`; wrong bearer → `TOOLS_ERROR`; no bearer 401, bad Host 421, browser Origin 403; port bound to `127.0.0.1` only.
+- **Overhead: +6.6ms per tool call** (MCP 11.9ms median vs 5.3ms for the old direct path; 40 calls each).
+- **Eval: 23/23** with the tool list loaded over MCP (19,358 tokens).
+- `make test-trace`: api, ai, mcp-tools and flight-mock all in one trace.
+- `make test-voice`: 4/5. The failure is **not MCP**: "AS34ZZ" is heard as "as 34ZZ" and no tool is called. Logged as §19 #25i.
+
+**Not done / decided against:**
+- Pinning the protocol version to skip `server/discover` and the post-call `tools/list` (~2 round trips per call): not worth it at +6.6ms, and it couples us to one protocol version.
+- The worker still calls the flight service directly (§19 #9b).
+- **Option (b)**: future plan, §21.

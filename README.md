@@ -11,9 +11,9 @@ vision and [PROGRESS.md](PROGRESS.md) for what actually works today.
 ## Quickstart
 
 ```bash
-make setup     # create .env from the template
+make setup     # create .env from the template, then fill in the two MCP secrets (see .env.example)
 make models    # download Whisper + Piper models (~670MB)
-make up        # start Postgres, Redis, the flight service and the admin UIs
+make up        # start Postgres, Redis, the flight service, the MCP tool server and the admin UIs
 make migrate   # apply the SQL schema
 make seed      # load sample data
 make doctor    # verify the whole toolchain
@@ -35,7 +35,7 @@ Docker Desktop, plus `brew install fnm uv ollama whisper-cpp` and
 ```
 Browser mic ──► AI service (FastAPI) ──► STT ──► LLM (tool calling) ──► TTS ──► audio back
                       │                                  │
-                      │                                  └──► Flight service (mock, chaos-injectable)
+                      │                                  └──► MCP tool server ──► Flight service (mock, chaos-injectable)
                       ▼
               Redis priority queue ──► Worker + Scheduler ──► retry / backoff / DLQ
                       │                        │
@@ -52,6 +52,7 @@ Everything runs locally first, then on a local `kind` cluster, then on AWS.
 | `services/ai/` | FastAPI — providers, tools, flows, turn orchestrator |
 | `services/api/` | Fastify + TypeScript — REST, auth, RBAC |
 | `services/worker/` | Python — queue consumer, scheduler, retry engine |
+| `services/mcp-tools/` | The agent's 9 tools as an MCP server — bearer secret, Host/Origin checks, gate-signed tokens for cancel/reschedule |
 | `services/flight-mock/` | Fake airline backend with an injectable chaos engine |
 | `services/web/` | Next.js servicing dashboard |
 | `db/migrations/` | Raw SQL — the single source of truth for the schema |

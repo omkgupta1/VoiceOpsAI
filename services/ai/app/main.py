@@ -27,14 +27,13 @@ from voiceops_telemetry import metrics
 # bound the unpatched symbol silently does nothing.
 telemetry.setup("ai")
 
-# Importing the tools module is what registers them.
-import app.tools.flight
 from app.api.routes import router
 from app.config import settings
 from app.core import persistence, queue
 from app.flows.loader import load_flows
 from app.providers.registry import active
 from app.tools.base import registry
+from app.tools.mcp import load_tools_at_startup
 
 
 def _validate_flows() -> None:
@@ -56,8 +55,22 @@ def _validate_flows() -> None:
                 )
 
 
+def _require_secrets() -> None:
+    """Without these every tool call would be refused; say so at startup instead."""
+    missing = [name for name, value in (
+        ("MCP_AUTH_TOKEN", settings.mcp_auth_token),
+        ("TOOLS_CONFIRMATION_SECRET", settings.tools_confirmation_secret),
+    ) if not value]
+    if missing:
+        raise SystemExit(f"{', '.join(missing)} not set — see .env.example")
+
+
 @asynccontextmanager
 async def lifespan(app: FastAPI):
+    _require_secrets()
+    # The tools come from the mcp-tools service, so they exist only once it has
+    # answered — and the flows can only be checked against them after that.
+    await load_tools_at_startup()
     _validate_flows()
     await persistence.open_pool()
     await queue.open_client()

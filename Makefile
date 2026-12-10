@@ -136,13 +136,13 @@ test-load: ## k6 load profile (SCENARIO=turns to include real voice turns)
 	@k6 run $(if $(SCENARIO),-e SCENARIO=$(SCENARIO),) tests/load/voice.js
 
 lint: ## Ruff across every Python package, tsc across both TypeScript ones
-	@uvx ruff check packages services/ai services/worker services/flight-mock scripts
+	@uvx ruff check packages services/ai services/worker services/flight-mock services/mcp-tools scripts
 	@cd $(API_DIR) && $(NODE_ENV_SETUP) && npm run typecheck
 	@cd $(WEB_DIR) && $(NODE_ENV_SETUP) && npm run typecheck
 	@echo "  lint and typecheck clean"
 
 lint-fix: ## Apply every fix ruff can make safely
-	@uvx ruff check --fix packages services/ai services/worker services/flight-mock scripts
+	@uvx ruff check --fix packages services/ai services/worker services/flight-mock services/mcp-tools scripts
 
 eval: ## Measure tool selection (RUNS=3 to stabilise, MODE=compare vs unscoped)
 	@cd $(AI_DIR) && uv run python eval_tools.py --runs $(RUNS) --mode $(MODE)
@@ -172,11 +172,13 @@ test-queue: ## Verify priority, crash recovery, backoff, DLQ and idempotency
 	@cd $(QUEUE_DIR) && uv run pytest -v
 
 
-vendor: ## Copy the shared telemetry package into the flight service build context
+vendor: ## Copy the shared telemetry package into the flight and MCP tool build contexts
 	@# vendor/ is gitignored, so a fresh checkout (CI) has no parent for rsync to copy into.
-	@mkdir -p services/flight-mock/vendor
-	@rsync -a --delete --exclude '__pycache__' --exclude '*.egg-info' \
-	  packages/telemetry-py/ services/flight-mock/vendor/telemetry-py/
+	@for svc in flight-mock mcp-tools; do \
+	  mkdir -p services/$$svc/vendor && \
+	  rsync -a --delete --exclude '__pycache__' --exclude '*.egg-info' \
+	    packages/telemetry-py/ services/$$svc/vendor/telemetry-py/ || exit 1; \
+	done
 
 traces: ## Open Jaeger
 	@open http://localhost:16686

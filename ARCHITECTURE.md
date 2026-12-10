@@ -14,13 +14,14 @@ need to know where something lives.
 it can actually change your booking. When something breaks, the system retries by
 itself instead of losing your request.
 
-### The six pieces
+### The seven pieces
 
 | Piece | What it is | Where | Language |
 |---|---|---|---|
 | **Dashboard** | The web UI you log into | :3001 | Next.js + React |
 | **Platform API** | The front door. Checks who you are, what you're allowed to do | :3000 | Node + Fastify |
 | **AI service** | Speech → thinking → speech. Decides which tool to run | :8000 | Python + FastAPI |
+| **MCP tool server** | The AI's 9 tools, served over MCP. The only thing the AI calls to act | :8003 (loopback only) | Python + MCP SDK |
 | **Flight service** | A fake airline backend, with a "break it" switch | :8002 | Python + FastAPI |
 | **Worker** | Does background work, retries what failed | no port | Python |
 | **Datastores** | Postgres (memory) + Redis (the job queue) | :5432 / :6379 | — |
@@ -33,6 +34,12 @@ Plus three observability tools: **Jaeger** (:16686) shows a request's journey,
 **1. The AI service is never reachable from outside.** It can cancel bookings and
 has no idea who is calling. Only the Platform API can reach it, and the API checks
 your token first. This is why the dashboard talks to :3000 and never to :8000.
+
+**Same idea one layer down: the tool server trusts nobody by default.** It binds
+to loopback, needs a bearer secret, and will not cancel or reschedule anything
+without a short-lived token signed by the AI service's confirmation gate. So even
+something that gets past the secret cannot change a booking the gate did not
+approve.
 
 **2. Redis holds *work*, Postgres holds *history*.** Redis knows what still needs
 doing right now. Postgres remembers everything that ever happened. Redis forgets a
@@ -132,8 +139,9 @@ This is the heart of the project. It is written from raw Redis commands on purpo
 
 | File | What it does |
 |---|---|
-| `tools/base.py` | What a tool is: a name, a schema the model sees, and a result. Tools return failures, never throw. |
-| `tools/flight.py` | The 9 real tools — check status, get booking, cancel, reschedule, refunds, weather, aircraft, escalate. Also cleans up misheard flight numbers ("AI 858" → "AI858"). |
+| `tools/base.py` | What a tool is: a name, a schema the model sees, and a result. Tools return failures, never throw. Knows nothing about MCP. |
+| `tools/mcp.py` | Fetches the 9 tools from the MCP tool server at startup and calls them over MCP. Decides *itself* which tools are dangerous (fails closed), uses a fresh MCP client per call (survives tool-server restarts), and turns every network failure into a normal tool result. |
+| `tools/confirmation.py` | Signs the gate's approval: an HMAC token bound to one tool, one booking, one minute. A copy of the tool server's verifier, kept identical by tests. |
 
 **Flows — narrowing what the AI can do**
 
@@ -150,9 +158,11 @@ This is the heart of the project. It is written from raw Redis commands on purpo
 | `eval_tools.py` | Measures how often the model picks the right tool **with the right arguments**, each case replayed with the conversation that leads to it. How prompt changes were proven, not guessed. |
 | `test_voice_loop.py` | Speaks real audio at the agent, end to end. Needs the real model. |
 | `tests/test_gate.py` | Proves the confirmation gate blocks unconfirmed booking changes. |
-| `tests/test_tools.py` | Flight-number cleanup, tool descriptions, which tools are marked dangerous. |
+| `tests/test_mcp_client.py` | The MCP adapter against a real in-process MCP server: schemas, fail-closed "dangerous" decision, error mapping, unreachable server, wrong secret. |
+| `tests/test_mcp_live.py` | Against the running tool server (`make up`): the real tool list, and that a cancel without the gate's token is refused. |
+| `tests/test_confirmation.py` | The token format, and that this copy matches the tool server's byte for byte. |
 | `tests/test_flows.py` | Every tool a flow names really exists; states really do narrow the tool list. |
-| `tests/conftest.py` | The fake LLM used by tests, so nothing depends on a real model. |
+| `tests/conftest.py` | The fake LLM and stub tools used by tests, so nothing depends on a real model or the network. |
 
 ### `services/flight-mock/` — the fake airline (and the chaos switch)
 
@@ -169,7 +179,23 @@ This is the heart of the project. It is written from raw Redis commands on purpo
 | `app/routers/live.py` | Real weather (NOAA) and real aircraft positions (OpenSky). |
 | `app/routers/admin.py` | Turn chaos on and off at runtime. Immune to chaos itself. |
 | `app/live.py` | Talks to NOAA and OpenSky, with caching so we don't hammer them. |
-| `Dockerfile` | Builds the container. The only service that runs inside Docker. |
+| `Dockerfile` | Builds the container. |
+
+### `services/mcp-tools/` — the AI's tools, over MCP
+
+Sits between the AI service and the flight service. The AI service no longer
+calls the flight service itself; it asks this server, over the Model Context
+Protocol, to run a tool.
+
+| File | What it does |
+|---|---|
+| `app/main.py` | Starts the server: MCP at `/mcp` (stateless HTTP), plus `/health` and `/metrics`. Refuses to start without both secrets. Checks the bearer secret on every MCP request; refuses unexpected `Host` (421) and any browser `Origin` (403). |
+| `app/server.py` | The 9 tools, with MCP annotations (read-only vs destructive). Cancel and reschedule check the gate's token first. Unknown arguments are refused before any tool runs. |
+| `app/catalog.py` | The exact tool descriptions the model reads — copied by syntax tree from the old in-process tools, so the eval still measures the same text. |
+| `app/flight.py` | The tool handlers: HTTP calls to the flight service, misheard-ID cleanup ("AI 858" → "AI858"), response-shape checks. |
+| `app/confirmation.py` | Verifies the gate's token. |
+| `app/results.py` | Turns a tool result into MCP structured content, keeping `retryable` so the AI's retry queue still works. |
+| `Dockerfile` | Builds the container. Runs in Docker next to the flight service. |
 
 ### `services/worker/` — background jobs
 
@@ -294,9 +320,10 @@ Six flows. Follow the arrows.
       │     Ollama qwen2.5 ─────────────► "call check_flight_status"
       │                                     ~5s  ← the slow part
       │
-      ├─ 4. RUN THE TOOL               tools/flight.py
-      │     │                             cleans "6E 597" → "6E597"
-      │     └──► Flight service :8002 ──► Postgres
+      ├─ 4. RUN THE TOOL               tools/mcp.py
+      │     │  over MCP (+~7ms)
+      │     └──► MCP tool server :8003    cleans "6E 597" → "6E597"
+      │            └──► Flight service :8002 ──► Postgres
       │            ◄── {status: ON_TIME}    ~30ms
       │
       ├─ 5. ASK THE MODEL AGAIN        with the tool result added
@@ -351,8 +378,24 @@ version cancelled a **real booking** without ever asking.
       └──────────────────────────────────────────────┘
              │
              ▼
+      gate signs a token: "cancel_booking, UYO57P, valid 60s"
+             │
+             ▼
+      ┌──────────────────────────────────────────────┐
+      │  MCP TOOL SERVER   services/mcp-tools        │
+      │  token valid for THIS tool + THIS booking?   │
+      │  no token / forged / expired → refused,      │
+      │  flight service never called                 │
+      └──────────────────────────────────────────────┘
+             │
+             ▼
       booking cancelled.
 ```
+
+The token is the gate's decision made checkable somewhere else. Before MCP the
+gate and the tools were one process, so nothing could skip the gate. Once the
+tools sat behind a network port, anything that reached that port could call
+`cancel_booking` — the token closes that.
 
 **Why both checks?** Each alone has a hole:
 
@@ -463,7 +506,9 @@ Every request gets an ID. That ID travels with it everywhere.
      │
      ├── span: llm.complete        6.7s
      ├── span: tool check_flight   0.07s
-     │      └── Flight service reads the header too
+     │      └── MCP tool server: the trace id rides inside the
+     │          MCP request itself (`_meta`), not an HTTP header
+     │             └── Flight service reads the header
      │
      └── queues a job?
             │  writes the trace id INTO the job   propagation.py
@@ -490,14 +535,15 @@ are two separate mysteries. With it, they're one clickable line.
   make up
     │
     ├─ make vendor        copy the telemetry package into the
-    │                     flight service's build folder
-    │                     (it can't reach outside its own folder)
+    │                     flight service's and tool server's build
+    │                     folders (they can't reach outside them)
     │
     └─ docker compose up
          │
          ├─ postgres        ──► waits until it answers
          ├─ redis           ──► waits until it answers
          ├─ flight-mock     ──► needs postgres + jaeger first
+         ├─ mcp-tools       ──► needs flight-mock; 127.0.0.1 only
          ├─ jaeger          traces
          ├─ prometheus      numbers
          ├─ grafana         charts (already wired up)
@@ -522,7 +568,7 @@ If you want to actually understand it, read in this order:
 |---|---|---|
 | 1 | `services/ai/app/orchestrator/turn.py` | The heart. One conversation turn, start to finish, including the safety gate. |
 | 2 | `packages/queue-py/voiceops_queue/consumer.py` | The hardest code here. Atomic reservation, leases, crash recovery. |
-| 3 | `services/ai/app/tools/flight.py` | What the AI can actually do, and how failures are handled. |
+| 3 | `services/ai/app/tools/mcp.py` then `services/mcp-tools/app/server.py` | How the AI reaches its tools, and what stops anything else from using them. |
 | 4 | `services/api/src/auth/rbac.ts` | Tiny, and the whole permission model is visible at once. |
 | 5 | `docs/decisions/` | Six short notes on the six least obvious choices. |
 

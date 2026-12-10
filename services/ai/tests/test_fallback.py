@@ -228,7 +228,7 @@ def tools_succeed(monkeypatch):
     """Every tool succeeds without touching the network."""
     ran: list[str] = []
 
-    async def run(name, arguments):
+    async def run(name, arguments, *, confirmation=None):
         ran.append(name)
         return ToolResult.success({"pnr": arguments.get("pnr"), "status": "OK"})
 

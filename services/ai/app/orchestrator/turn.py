@@ -30,6 +30,7 @@ from app.core.queue import enqueue_retry
 from app.flows.loader import get_flow
 from app.orchestrator.prompt import SYSTEM_PROMPT
 from app.providers.base import LLMProvider, Message, ProviderError
+from app.tools import confirmation
 from app.tools.base import ToolResult, registry
 
 # Which tool defines the intent of a turn. Derived from what the model actually
@@ -310,6 +311,17 @@ async def run_turn(
                     )
                     continue
 
+            # The gate passed. Sign that, so the tool server — which will not
+            # change a booking on anyone else's word — can check it. Bound to this
+            # tool and this booking, valid for a minute.
+            token = None
+            if tool is not None and tool.mutating:
+                token = confirmation.mint(
+                    settings.tools_confirmation_secret,
+                    call.name,
+                    str(call.arguments.get("pnr", "")),
+                )
+
             with telemetry.span(
                 f"tool {call.name}",
                 attributes={
@@ -318,7 +330,9 @@ async def run_turn(
                     "tool.arguments": json.dumps(call.arguments, default=str),
                 },
             ) as tool_span:
-                result: ToolResult = await registry.run(call.name, call.arguments)
+                result: ToolResult = await registry.run(
+                    call.name, call.arguments, confirmation=token
+                )
                 tool_span.set_attribute("tool.ok", result.ok)
                 tool_span.set_attribute("tool.duration_ms", result.duration_ms)
                 if not result.ok:
@@ -335,7 +349,10 @@ async def run_turn(
             metrics.tool_duration_seconds.labels(call.name).observe(result.duration_ms / 1000)
             if not result.ok:
                 metrics.upstream_errors_total.labels(
-                    "flight-api",
+                    # TOOLS_* means the tool server itself failed; anything else
+                    # is the flight service's error, passed through it.
+                    "mcp-tools" if (result.error_code or "").startswith("TOOLS_")
+                    else "flight-api",
                     "RETRYABLE" if result.retryable else "PERMANENT",
                     result.error_code or "UNKNOWN",
                 ).inc()

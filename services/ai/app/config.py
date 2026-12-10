@@ -56,9 +56,18 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     gemini_model: str = "gemini-2.0-flash"
 
-    # ---------- Downstream ----------
-    flight_api_base_url: str = "http://localhost:8002"
-    flight_api_timeout_sec: float = 10.0
+    # ---------- Tools (MCP) ----------
+    # The agent's tools live in the mcp-tools service; this one is only a client.
+    mcp_tools_url: str = "http://127.0.0.1:8003/mcp"
+    # Bearer secret for the tool server, and the separate key the confirmation
+    # gate signs mutating calls with. Both are shared with mcp-tools via .env.
+    mcp_auth_token: str = ""
+    tools_confirmation_secret: str = ""
+    # One tool call end to end. Covers the tool server's own call to the flight
+    # service (10s) and reschedule's two of them, with room to spare.
+    mcp_call_timeout_sec: float = 25.0
+    # The tool list is fetched at startup; the tool server may still be booting.
+    mcp_startup_attempts: int = 10
 
     # ---------- Orchestration ----------
     # Cap on tool-calling round trips within one turn. Without it, a model that

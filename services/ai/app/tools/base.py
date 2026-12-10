@@ -5,6 +5,11 @@ A tool is a backend operation the model may choose to run. Each declares a JSON
 Schema the model sees, and returns a uniform result the orchestrator can turn
 into a tool message without knowing what the tool did.
 
+The tools themselves live in the mcp-tools service; `app/tools/mcp.py` fills this
+registry from it at startup. Nothing here knows about MCP — a handler is just an
+async function of the arguments and the confirmation token, which is what lets
+the tests register stubs.
+
 Failures are values, not exceptions. A tool that raises would abort the turn; a
 tool that *returns* a failure lets the model explain the problem to the customer
 in their own words, which is the whole point of putting an LLM in front of an API.
@@ -57,12 +62,17 @@ class ToolResult:
         )
 
 
+# handler(arguments, confirmation) -> result. `confirmation` is the gate's signed
+# approval for a mutating call, None otherwise.
+Handler = Callable[[dict[str, Any], str | None], Awaitable[ToolResult]]
+
+
 @dataclass(slots=True)
 class Tool:
     name: str
     description: str
     parameters: dict[str, Any]
-    handler: Callable[..., Awaitable[ToolResult]]
+    handler: Handler
     # Tools that change state. The Phase 5 flow engine requires explicit customer
     # confirmation before running any of these, which is why it is declared here
     # rather than inferred from the name.
@@ -97,7 +107,12 @@ class ToolRegistry:
             return [tool.spec for tool in self.tools.values()]
         return [self.tools[name].spec for name in names if name in self.tools]
 
-    async def run(self, name: str, arguments: dict[str, Any]) -> ToolResult:
+    def clear(self) -> None:
+        self.tools.clear()
+
+    async def run(
+        self, name: str, arguments: dict[str, Any], *, confirmation: str | None = None
+    ) -> ToolResult:
         tool = self.get(name)
         if tool is None:
             # A hallucinated tool name. Told plainly to the model, which then
@@ -107,8 +122,8 @@ class ToolRegistry:
                 f"No tool named '{name}'. Available: {', '.join(sorted(self.tools))}",
             )
 
-        # Reject unexpected arguments rather than passing them to the handler,
-        # where they would surface as an unhelpful TypeError.
+        # Checked here as well as on the tool server: the model gets a message
+        # it can act on ("Accepted: ...") without a network round trip.
         allowed = set(tool.parameters.get("properties", {}))
         unexpected = set(arguments) - allowed
         if unexpected:
@@ -125,7 +140,7 @@ class ToolRegistry:
                 f"{tool.name} requires: {', '.join(sorted(missing))}",
             )
 
-        return await tool.handler(**arguments)
+        return await tool.handler(arguments, confirmation)
 
 
 registry = ToolRegistry()

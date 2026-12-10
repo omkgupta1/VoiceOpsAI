@@ -48,7 +48,7 @@ jobs:
           cache-dependency-path: services/*/package-lock.json
 
       - name: Ruff
-        run: uvx ruff check packages services/ai services/worker services/flight-mock scripts
+        run: uvx ruff check packages services/ai services/worker services/flight-mock services/mcp-tools scripts
 
       - name: Typecheck the API
         working-directory: services/api
@@ -83,6 +83,11 @@ jobs:
       - name: AI service
         working-directory: services/ai
         run: uv run pytest -m "not integration and not model"
+
+      - name: MCP tool server
+        # Its pyproject installs the telemetry package from vendor/, which is
+        # gitignored, so it has to be synced first.
+        run: make vendor && cd services/mcp-tools && uv run pytest
 
       - name: RBAC matrix
         working-directory: services/api
@@ -183,9 +188,22 @@ jobs:
           cache-from: type=gha
           cache-to: type=gha,mode=max
 
+      - name: Build the MCP tool server image
+        uses: docker/build-push-action@v6
+        with:
+          context: services/mcp-tools
+          push: false
+          cache-from: type=gha,scope=mcp-tools
+          cache-to: type=gha,mode=max,scope=mcp-tools
+
       - name: Build the dashboard
         working-directory: services/web
         run: npm ci && npm run build
 
       - name: Validate the compose file
+        # The MCP secrets are required (`:?`) so the stack cannot start without
+        # them; placeholders are enough to check the file parses.
+        env:
+          MCP_AUTH_TOKEN: ci-placeholder
+          TOOLS_CONFIRMATION_SECRET: ci-placeholder
         run: docker compose config --quiet

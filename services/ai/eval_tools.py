@@ -44,13 +44,13 @@ from collections import Counter
 from dataclasses import dataclass, field
 from typing import Any
 
-import app.tools.flight  # noqa: F401  (registers the tools)
 from app.flows.loader import get_flow
 from app.orchestrator.prompt import SYSTEM_PROMPT
 from app.providers.base import LLMProvider, LLMResponse, Message, ProviderError, ToolCall
 from app.providers.llm.fallback import FallbackLLM
 from app.providers.registry import get_llm
 from app.tools.base import registry
+from app.tools.mcp import load_tools_at_startup
 
 GREEN, RED, YELLOW, DIM, RESET = "\033[32m", "\033[31m", "\033[33m", "\033[2m", "\033[0m"
 
@@ -378,6 +378,10 @@ async def main() -> int:
     parser.add_argument("--runs", type=int, default=1)
     parser.add_argument("--mode", choices=["scoped", "compare"], default="scoped")
     args = parser.parse_args()
+
+    # The model is scored on the tool descriptions the app really serves, so
+    # they come from the MCP tool server rather than a copy (needs `make up`).
+    await load_tools_at_startup()
 
     llm = model_under_test()
     print(f"\n  provider {llm.name}:{llm.model}   prompt {len(SYSTEM_PROMPT)} chars   "

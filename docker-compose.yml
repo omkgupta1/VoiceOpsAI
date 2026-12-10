@@ -83,6 +83,31 @@ services:
       jaeger:
         condition: service_healthy
 
+  # The agent's tools, over MCP. The AI service (on the host) is its only
+  # client. Bound to loopback: it is never meant to be reachable from outside
+  # this machine, and it refuses to start without both secrets.
+  mcp-tools:
+    build: ./services/mcp-tools
+    container_name: voiceops-mcp-tools
+    restart: unless-stopped
+    environment:
+      FLIGHT_API_BASE_URL: http://flight-mock:8002
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?set MCP_AUTH_TOKEN in .env (see .env.example)}
+      TOOLS_CONFIRMATION_SECRET: ${TOOLS_CONFIRMATION_SECRET:?set TOOLS_CONFIRMATION_SECRET in .env}
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+      ENV: local
+    ports:
+      - "127.0.0.1:${MCP_TOOLS_PORT:-8003}:8003"
+    volumes:
+      - ./services/mcp-tools/app:/app/app:ro
+    command: ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8003", "--reload"]
+    depends_on:
+      flight-mock:
+        condition: service_healthy
+      jaeger:
+        condition: service_healthy
+
   # ---------- Observability ----------
 
   # Jaeger receives OTLP directly, so there is no collector in between. A

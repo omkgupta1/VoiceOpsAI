@@ -17,8 +17,10 @@ in one breath; (2) without (1) lets it cancel a booking never described to anyon
 
 from __future__ import annotations
 
-import pytest
+from app.config import settings
 from app.orchestrator.turn import run_turn
+from app.tools import confirmation
+from app.tools.base import ToolResult
 
 
 async def test_lookup_and_cancel_in_one_turn_is_blocked(scripted, call, blocked, executed) -> None:
@@ -75,14 +77,17 @@ async def test_reschedule_is_gated_too(scripted, call, blocked) -> None:
     assert "reschedule_booking" in blocked(result)
 
 
-@pytest.mark.integration
-async def test_a_failed_lookup_does_not_make_a_booking_confirmable(scripted, call) -> None:
+async def test_a_failed_lookup_does_not_make_a_booking_confirmable(
+    scripted, call, tool_results
+) -> None:
     """
     Only a *successful* read-back earns the right to confirm.
 
-    Marked integration: it needs the flight service to actually fail the lookup.
     A booking the system could not even find must never become confirmable.
+    (This needed the real flight service before the tools moved behind MCP; with
+    stub tools it is a unit test.)
     """
+    tool_results["get_booking"] = ToolResult.failure("NOT_FOUND", "no such booking")
     result = await run_turn(
         "look up ABC123 then cancel it",
         llm=scripted([call("get_booking", pnr="ABC123")], "I could not find that booking."),
@@ -109,3 +114,46 @@ async def test_a_read_only_tool_is_never_gated(scripted, call, executed) -> None
     )
 
     assert "check_flight_status" in executed(result)
+
+
+# ---------- The gate's signed approval (MCP) ----------
+#
+# The tool server refuses a mutating call without a token signed with the
+# confirmation secret. These check that the gate signs exactly what it approved.
+
+
+async def test_an_approved_change_carries_a_token_for_that_tool_and_booking(
+    scripted, call, tool_calls
+) -> None:
+    await run_turn(
+        "yes, cancel it",
+        llm=scripted([call("cancel_booking", pnr="ABC123")], "Cancelled."),
+        informed_bookings={"ABC123"},
+    )
+
+    [(name, _, token)] = tool_calls
+    secret = settings.tools_confirmation_secret
+    assert name == "cancel_booking"
+    assert confirmation.verify(secret, token, "cancel_booking", "ABC123") is None
+    # Bound to the tool and the booking: useless for anything else.
+    assert confirmation.verify(secret, token, "reschedule_booking", "ABC123")
+    assert confirmation.verify(secret, token, "cancel_booking", "XYZ789")
+
+
+async def test_a_blocked_change_never_reaches_the_tool(scripted, call, tool_calls) -> None:
+    """No token is minted for a call the gate stopped — the tool is not called at all."""
+    await run_turn(
+        "cancel ABC123",
+        llm=scripted([call("cancel_booking", pnr="ABC123")], "Let me check first."),
+    )
+
+    assert tool_calls == []
+
+
+async def test_read_only_tools_get_no_token(scripted, call, tool_calls) -> None:
+    await run_turn(
+        "is AI858 on time?",
+        llm=scripted([call("check_flight_status", flight_number="AI858")], "On time."),
+    )
+
+    assert tool_calls == [("check_flight_status", {"flight_number": "AI858"}, None)]

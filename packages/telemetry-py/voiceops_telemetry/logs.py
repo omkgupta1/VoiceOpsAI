@@ -90,9 +90,11 @@ def configure(service: str, *, level: str | None = None, json_output: bool | Non
     root.handlers = [handler]
     root.setLevel((level or os.environ.get("LOG_LEVEL", "info")).upper())
 
-    # These two narrate every request they serve or make; at INFO they bury the
-    # lines we actually wrote.
+    # These narrate every request they serve or make; at INFO they bury the
+    # lines we actually wrote. httpx2 is the MCP SDK's HTTP client (a separate
+    # package from httpx), which would log every tool call twice.
     logging.getLogger("httpx").setLevel(logging.WARNING)
+    logging.getLogger("httpx2").setLevel(logging.WARNING)
     logging.getLogger("uvicorn.access").setLevel(logging.WARNING)
 
 
