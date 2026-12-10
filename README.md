@@ -19,6 +19,10 @@ make seed      # load sample data
 make doctor    # verify the whole toolchain
 ```
 
+Run the services with `make ai`, `make worker`, `make api` and `make web`, then
+open the dashboard's **Console** at http://localhost:3001/console: **Live call** to
+talk hands-free (interrupt the agent any time), or **Hold to talk**.
+
 Then open [the flight API docs](http://localhost:8002/docs),
 [pgweb](http://localhost:8081) and [RedisInsight](http://localhost:5540).
 `make help` lists every command.
@@ -33,7 +37,7 @@ Docker Desktop, plus `brew install fnm uv ollama whisper-cpp` and
 ## Design in one diagram
 
 ```
-Browser mic ──► AI service (FastAPI) ──► STT ──► LLM (tool calling) ──► TTS ──► audio back
+Browser mic ──WebRTC (Pipecat: VAD, barge-in)──► AI service ──► STT ──► LLM (tool calling) ──► TTS ──► audio back
                       │                                  │
                       │                                  └──► MCP tool server ──► Flight service (mock, chaos-injectable)
                       ▼

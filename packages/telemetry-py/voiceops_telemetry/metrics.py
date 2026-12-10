@@ -80,6 +80,13 @@ mcp_refused_total = Counter(
     ["reason"],  # unauthorized | confirmation_required | invalid_arguments
 )
 
+realtime_events_total = Counter(
+    "voiceops_realtime_events_total",
+    "What happened in real-time calls that a hold-to-talk turn never does.",
+    # interrupted | readback_unheard | stale_dropped | turn_failed | connected | disconnected
+    ["channel", "event"],
+)
+
 # ---------------------------------------------------------------- queue
 
 queue_depth = Gauge(
@@ -199,6 +206,7 @@ __all__ = [
     "jobs_total",
     "mcp_refused_total",
     "queue_depth",
+    "realtime_events_total",
     "serve",
     "tool_calls_total",
     "tool_duration_seconds",

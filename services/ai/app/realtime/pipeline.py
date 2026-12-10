@@ -1,0 +1,101 @@
+"""
+One real-time call, as a Pipecat pipeline.
+
+The same pipeline serves every transport; only the transport (and the audio
+rates a phone line forces) differ:
+
+  * browser: WebRTC (`SmallWebRTCTransport`), peer to peer with the dashboard.
+    WebRTC rather than a WebSocket because the browser's echo cancellation
+    works on WebRTC audio: without it the agent hears itself through the
+    caller's speakers and "interrupts" its own replies.
+  * phone: Twilio Media Streams over a WebSocket, 8kHz μ-law (added later).
+"""
+
+from __future__ import annotations
+
+from loguru import logger
+from pipecat.audio.vad.silero import SileroVADAnalyzer
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineParams, PipelineWorker
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMContextAggregatorPair,
+    LLMUserAggregatorParams,
+)
+from pipecat.transports.base_transport import BaseTransport
+from pipecat.workers.runner import WorkerRunner
+from voiceops_telemetry import metrics
+
+from app.core import persistence
+from app.providers.registry import get_stt, get_tts
+from app.realtime.brain import PlaybackTracker, VoiceOpsBrain
+from app.realtime.services import ProviderSTT, ProviderTTS
+
+
+async def run_call(
+    transport: BaseTransport,
+    *,
+    channel: str,
+    audio_in_sample_rate: int | None = None,
+    audio_out_sample_rate: int | None = None,
+) -> str:
+    """Run one call until the caller hangs up. Returns the call id."""
+    call_id = await persistence.create_call(channel=channel)
+    metrics.realtime_events_total.labels(channel, "connected").inc()
+    logger.info(f"call {call_id}: {channel} connected")
+
+    stt = ProviderSTT(get_stt())
+    tts = ProviderTTS(get_tts())
+
+    # Pipecat's own record of the conversation. Only used for turn-taking and to
+    # hand the brain what the caller said; the history the model sees comes
+    # from Postgres, like every other channel's.
+    context = LLMContext()
+    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
+        context,
+        user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
+    )
+    brain = VoiceOpsBrain(call_id, channel=channel)
+    tracker = PlaybackTracker(brain)
+
+    pipeline = Pipeline([
+        transport.input(),
+        stt,
+        user_aggregator,
+        brain,
+        tts,
+        transport.output(),
+        tracker,
+        assistant_aggregator,
+    ])
+
+    rates = {
+        key: value for key, value in (
+            ("audio_in_sample_rate", audio_in_sample_rate),
+            ("audio_out_sample_rate", audio_out_sample_rate),
+        ) if value
+    }
+    worker = PipelineWorker(
+        pipeline,
+        params=PipelineParams(enable_metrics=True, **rates),
+        # A call nobody speaks on for this long is over (a tab left open).
+        idle_timeout_secs=300,
+    )
+    runner = WorkerRunner(handle_sigint=False)
+
+    @transport.event_handler("on_client_connected")
+    async def on_client_connected(transport, client):
+        await brain.greet()
+
+    @transport.event_handler("on_client_disconnected")
+    async def on_client_disconnected(transport, client):
+        await runner.cancel()
+
+    try:
+        await runner.add_workers(worker)
+        await runner.run()
+    finally:
+        await persistence.end_call(call_id=call_id)
+        metrics.realtime_events_total.labels(channel, "disconnected").inc()
+        logger.info(f"call {call_id}: {channel} ended")
+    return call_id

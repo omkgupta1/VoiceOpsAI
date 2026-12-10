@@ -2,14 +2,24 @@
 
 import { useEffect, useRef, useState } from 'react';
 import { api, type TurnResponse } from '@/lib/api';
+import { RealtimeCall, type CallEvent } from '@/lib/realtime';
 import { ErrorNote, Panel, Pill, toneStyle, toneVar } from '@/lib/ui';
 
+/** What a transcript card shows about a turn; both modes produce it. */
+type TurnView = Pick<
+  TurnResponse,
+  'intent' | 'escalated' | 'awaiting_confirmation' | 'tool_calls' | 'queued_jobs' | 'timings'
+> & { flow: { state: string | null } };
+
 interface Entry {
-  who: 'you' | 'agent';
+  who: 'you' | 'agent' | 'system';
   text: string;
-  turn?: TurnResponse;
+  turn?: TurnView;
   failed?: boolean;
 }
+
+type Mode = 'live' | 'hold';
+type LiveState = 'idle' | 'connecting' | 'listening' | 'you' | 'agent';
 
 /** Suggested openers — the fastest way to see the agent do something real. */
 const PROMPTS = [
@@ -27,6 +37,9 @@ export default function ConsolePage() {
   const [error, setError] = useState<string | null>(null);
   const [micReady, setMicReady] = useState(false);
   const [level, setLevel] = useState(0);
+  const [mode, setMode] = useState<Mode>('live');
+  const [live, setLive] = useState<LiveState>('idle');
+  const call = useRef<RealtimeCall | null>(null);
 
   const stream = useRef<MediaStream | null>(null);
   const recorder = useRef<MediaRecorder | null>(null);
@@ -41,6 +54,7 @@ export default function ConsolePage() {
       .then((granted) => { stream.current = granted; setMicReady(true); })
       .catch(() => setMicReady(false));
     return () => {
+      call.current?.stop();
       stream.current?.getTracks().forEach((track) => track.stop());
       void audioCtx.current?.close();
       cancelAnimationFrame(meter.current);
@@ -73,6 +87,64 @@ export default function ConsolePage() {
     };
     tick();
   }
+
+  // ---------- Live call ----------
+
+  function onCallEvent(event: CallEvent) {
+    switch (event.kind) {
+      case 'call':
+        setCallId(event.callId);
+        break;
+      case 'heard':
+        setEntries((current) => [...current, { who: 'you', text: event.text }]);
+        break;
+      case 'turn':
+        setEntries((current) => [...current, { who: 'agent', text: event.turn.reply, turn: event.turn }]);
+        break;
+      case 'readback_unheard':
+        setEntries((current) => [...current, {
+          who: 'system',
+          text: `You interrupted the readback of ${event.bookings.join(', ')}, so it doesn't count `
+            + 'as confirmed. The agent will read it back again before changing anything.',
+        }]);
+        break;
+      case 'you_speaking':
+        setLive(event.speaking ? 'you' : 'listening');
+        break;
+      case 'agent_speaking':
+        setLive(event.speaking ? 'agent' : 'listening');
+        break;
+      case 'ended':
+        call.current = null;
+        setLive('idle');
+        cancelAnimationFrame(meter.current);
+        setLevel(0);
+        break;
+    }
+  }
+
+  async function startCall() {
+    setError(null);
+    setEntries([]);
+    setCallId(undefined);
+    setLive('connecting');
+    const next = new RealtimeCall(onCallEvent);
+    call.current = next;
+    try {
+      await next.start();
+      setLive('listening');
+      if (next.microphone) startMeter(next.microphone);
+    } catch (caught) {
+      next.stop();
+      setError(`Could not start the call: ${(caught as Error).message}`);
+    }
+  }
+
+  function hangUp() {
+    call.current?.stop();
+  }
+
+  // ---------- Hold to talk ----------
 
   function record(turn: TurnResponse, heard?: string) {
     setCallId(turn.call_id);
@@ -146,6 +218,65 @@ export default function ConsolePage() {
 
       {error && <ErrorNote message={error} />}
 
+      <div className="flex gap-1 rounded-xl border border-[var(--color-line)] p-1 text-sm w-fit">
+        {(['live', 'hold'] as const).map((option) => (
+          <button
+            key={option}
+            onClick={() => { if (live === 'idle') setMode(option); }}
+            disabled={live !== 'idle'}
+            className="rounded-lg px-3 py-1.5 transition disabled:cursor-not-allowed"
+            style={mode === option ? toneStyle('accent', 0.16, 0.4) : { borderColor: 'transparent' }}
+          >
+            {option === 'live' ? 'Live call' : 'Hold to talk'}
+          </button>
+        ))}
+      </div>
+
+      {mode === 'live' && (
+        <Panel index={0} accent={live === 'idle' ? 'ok' : 'bad'}>
+          <button
+            onClick={() => (live === 'idle' ? void startCall() : hangUp())}
+            disabled={!micReady || live === 'connecting'}
+            className={`relative w-full overflow-hidden rounded-2xl border px-4 py-6 font-medium transition select-none disabled:opacity-50 ${
+              live !== 'idle' ? 'halo' : 'hover:border-[var(--color-accent)]'
+            }`}
+            style={live === 'idle'
+              ? { borderColor: 'var(--color-line)' }
+              : { ...toneStyle(live === 'agent' ? 'accent' : 'bad', 0.16), color: 'var(--color-ink)' }}
+          >
+            {live === 'you' && (
+              <span
+                className="absolute inset-y-0 left-0 transition-[width] duration-75"
+                style={{
+                  width: `${level * 100}%`,
+                  background: `linear-gradient(90deg, rgb(var(--bad-rgb) / 0.35), transparent)`,
+                }}
+              />
+            )}
+            <span className="relative flex items-center justify-center gap-2.5">
+              <span
+                aria-hidden
+                className={`text-lg ${live !== 'idle' ? 'breathe' : ''}`}
+                style={{ color: live === 'idle' ? toneVar('ok') : live === 'agent' ? toneVar('accent') : toneVar('bad') }}
+              >
+                {live === 'idle' ? '☎' : '◉'}
+              </span>
+              {!micReady ? 'Microphone unavailable — allow access and reload'
+                : live === 'idle' ? 'Start call'
+                : live === 'connecting' ? 'Connecting…'
+                : live === 'agent' ? 'Agent speaking — just talk to interrupt · click to hang up'
+                : live === 'you' ? 'Listening to you… · click to hang up'
+                : 'Your turn — just speak · click to hang up'}
+            </span>
+          </button>
+          <p className="mt-3 text-center text-xs text-[var(--color-muted)]">
+            Talk naturally: the agent answers when you pause, and stops if you talk over it.
+            Headphones help.
+          </p>
+        </Panel>
+      )}
+
+      {mode === 'hold' && (
       <Panel index={0} accent={recording ? 'bad' : 'ok'}>
         <button
           onMouseDown={startRecording}
@@ -214,9 +345,10 @@ export default function ConsolePage() {
           </button>
         </form>
       </Panel>
+      )}
 
       <div className="space-y-3">
-        {entries.length === 0 && (
+        {entries.length === 0 && mode === 'hold' && (
           <div className="rise py-6 text-center" style={{ '--i': 1 } as React.CSSProperties}>
             <p className="text-[var(--color-muted)]">Hold the button and speak, or start with one of these:</p>
             <div className="mt-3 flex flex-wrap justify-center gap-2">
@@ -237,6 +369,17 @@ export default function ConsolePage() {
 
         {entries.map((entry, index) => {
           const you = entry.who === 'you';
+          if (entry.who === 'system') {
+            return (
+              <div
+                key={index}
+                className="rise rounded-xl border px-3.5 py-2 text-[13px]"
+                style={{ ...toneStyle('warn', 0.08, 0.26), color: 'var(--color-ink)' }}
+              >
+                {entry.text}
+              </div>
+            );
+          }
           return (
             <div
               key={index}

@@ -15,6 +15,7 @@ dependencies = [
     "voiceops-queue",
     "voiceops-telemetry",
     "mcp>=2.3,<3",
+    "pipecat-ai[silero,webrtc,websocket]>=1.18,<2",
 ]
 
 [tool.uv.sources]

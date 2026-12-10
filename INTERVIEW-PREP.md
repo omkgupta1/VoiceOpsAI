@@ -1263,12 +1263,12 @@ pulls the trace from Jaeger's API, and asserts it spans the services.
 
 ## 17. Testing and CI
 
-### 253 tests, 8 suites (was 202 / 7 before MCP, 131 / 6 before Dec 2026)
+### 266 tests, 8 suites (was 253 before real-time calls, 202 / 7 before MCP, 131 / 6 before Dec 2026)
 | Suite | Count | Needs | Where |
 |---|---|---|---|
 | Queue unit (backoff 6, errors 13, models 4, propagation 4) | 27 | nothing | `packages/queue-py/tests/` |
 | Queue integration | 10 | **real Redis** | `test_queue.py` |
-| AI service (gate 11, flows 6, Groq LLM 14, fallback + degraded turns 19, Groq STT 9, **MCP client 14, confirmation token 3** + **4 live MCP integration**) | 80 | unit: nothing (stub tools; MCP tested against an in-process server). Integration: `make up` | `services/ai/tests/` |
+| AI service (gate 11, flows 6, Groq LLM 14, fallback + degraded turns 19, Groq STT 9, MCP client 14, confirmation token 3, **real-time brain 13** + 4 live MCP integration) | 93 | unit: nothing (stub tools; MCP tested against an in-process server). Integration: `make up` | `services/ai/tests/` |
 | **MCP tool server (Dec 2026)**: tool handlers + ID cleanup, token mint/verify, the 9 tools over real MCP in-process, bearer/Host/Origin over HTTP | 40 | nothing | `services/mcp-tools/tests/` |
 | **Flight service unit (Dec 2026)**: AirLabs parsing, status mapping, codeshares, key never leaks (body + tracing), error classification, local times | 29 | nothing (`httpx.MockTransport`) | `services/flight-mock/tests/test_airlabs.py` |
 | API RBAC matrix | 52 | nothing | `rbac.test.ts` (vitest) |
@@ -1330,7 +1330,8 @@ Philosophy (be ready to defend each):
 | **88 spans** in one trace, ~40s, 3 processes | Jaeger, confirmed cancel + 5 retries + requeue |
 | 5 max attempts, 60s visibility timeout, 1s scheduler tick, 0.1s poll, 4 workers | config |
 | 3 priorities, **3 Lua scripts**, 7 Redis key types | code |
-| **253 tests**, 8 suites (37 queue / 80 AI / 29 flight / 40 mcp-tools / 52 RBAC / 15 HTTP) | `make test`, Dec 2026 (after MCP) |
+| **266 tests**, 8 suites (37 queue / 93 AI / 29 flight / 40 mcp-tools / 52 RBAC / 15 HTTP) | `make test`, Dec 2026 (after real-time calls) |
+| **Real-time call: ~3.5s from the end of your sentence to the agent's voice** (≈1.9s VAD end-of-turn + STT, ≈1.8s LLM + tools + first sentence of TTS); barge-in stops playback at once | `make test-realtime` event timings, Dec 2026 |
 | **MCP overhead +6.6ms per tool call** (11.9 vs 5.3ms median); fresh client per call (reused: 0.8ms but dies on server restart) | 40 calls each, Dec 2026 |
 | **Voice turn ~2–3s** on Groq (STT ~450ms + LLM ~1s + Piper TTS ~600ms) vs ~10s local; `make test-voice` 5/5 | Dec 2026 |
 | STT identifiers intact (12 Piper phrases × 3): v3 18/36, **v3 + prompt 27/36**, turbo + prompt 21/36 | Dec 2026 |
@@ -1446,7 +1447,12 @@ not knowing your own system. Items marked **(docs)** are already documented;
 26. Coordinates read aloud as raw lat/lon.
 27. History: the last 20 turns only, prose only.
 28. The eval is small (23 cases), first-tool-only, with hand-written (not replayed) history.
-29. No barge-in, push-to-talk only (deliberate: the gate is turn-based, so turn boundaries must be unambiguous).
+29. ~~No barge-in, push-to-talk only~~ **Live calls added Dec 2026 (Pipecat)**, with barge-in. The gate concern that kept it push-to-talk is handled: an interrupted readback doesn't count (§26).
+29a. **Real-time latency ~3.5s** end of speech → agent voice. Levers: lower the VAD stop time / add Pipecat's smart-turn model, stream LLM tokens into TTS (our `run_turn` returns whole replies), a faster first TTS sentence.
+29b. **Real-time works on one machine / LAN only.** No STUN/TURN servers, so WebRTC can't cross NATs yet; deployment needs a TURN server (coturn) or a hosted one. WebRTC media also uses UDP ports on the AI host (DTLS-encrypted, and only the peer that did the authenticated signalling can connect).
+29c. **Who owns a call's `pc_id` is kept in the API's memory** (fine for one instance; Redis for several).
+29d. **Answers the caller talked over are not recorded** (by design: not heard, not persisted, so the gate state matches). The greeting isn't recorded either.
+25j. **⚠ History is prose only, so identifiers the model *worked out* get lost (open, found Dec 2026 in a live call).** STT heard "MUV as FPG"; the model correctly looked up MUVFPG; next turn "yes, cancel it" → the model asked for the reference again, because the history keeps what was said, not tool arguments, and the readback text didn't repeat the PNR. The gate state was right (MUVFPG was informed). Fix idea: keep a short "[looked up booking MUVFPG]" note on agent turns in the history, then re-run `make eval`.
 
 ### Ops / process
 30. **CI was written before the repo had a remote.** Now that it's on GitHub, **check the Actions tab** and fix anything red before you show it.
@@ -1806,6 +1812,38 @@ own list **and** the server marks it read-only. Anything new is gated. Fail clos
 restarts ("Connection closed", and a `CancelledError` leaked into the caller).
 5ms against a 1-second turn is the cheap side of that trade. Verified: rebuilt
 the tool server under a running AI service, next turn worked.
+
+**Q: How do live calls work? Why Pipecat?** (Dec 2026)
+Pipecat runs the real-time part: WebRTC audio in, Silero VAD to decide when
+you've finished, interruption handling, audio out. Where a Pipecat app puts its
+LLM, I put a small processor that calls our existing `run_turn`, so flows, MCP
+tools and the gate are the same code as the typed and hold-to-talk paths. Our
+own Groq STT and Piper TTS are wrapped as Pipecat services (one set of
+providers, the measured Groq prompt carries over; Pipecat's own Piper would run
+a GPL library in-process).
+
+**Q: Why WebRTC and not a WebSocket for the browser?** Echo cancellation. The
+browser cancels echo for audio it plays from a WebRTC track. Without it the
+agent hears itself through your speakers and "interrupts" its own reply.
+(Phones will use a WebSocket: that's what Twilio streams, and the phone handles echo.)
+
+**Q: Barge-in breaks your confirmation gate, doesn't it?** It would have. The
+gate allows a change only after the booking was read back on an earlier turn,
+and "read back" meant the text was generated. With barge-in the customer may
+not have *heard* it. So the brain tracks whether each reply actually played:
+the reply's end marker leaves Pipecat's output transport only after the audio
+before it has been written out at real-time pace. If the caller interrupts
+first, the bookings that reply made confirmable are taken back. Tested in unit
+tests and live (`make test-realtime`: interrupted readback → "yes, cancel it"
+refused, booking untouched).
+
+**Q: What if the caller speaks while the agent is still thinking?** Turns run
+one at a time. A finished turn that's been overtaken is dropped unheard and not
+saved, and the caller's words are answered together next turn. Except if it
+changed something: a cancellation that happened is always said and saved. And
+a turn is never cancelled halfway (Pipecat cancels work on interruption, so each
+turn runs as its own task), because a half-finished turn could cancel a booking
+and lose the record of it.
 
 **Q: Explain your RBAC.** → §13 table; why a table; 401 vs 403; the hand-written test expectation.
 
@@ -2484,3 +2522,79 @@ access for staff via OAuth 2.1) is written up as a **future plan** in §21.
 - Pinning the protocol version to skip `server/discover` and the post-call `tools/list` (~2 round trips per call): not worth it at +6.6ms, and it couples us to one protocol version.
 - The worker still calls the flight service directly (§19 #9b).
 - **Option (b)**: future plan, §21.
+
+### 2026-12-10: Ran the whole stack for Om's own manual testing
+
+- Started everything: `make up` (Docker: Postgres, Redis, flight-mock, **mcp-tools**, Jaeger, Prometheus, Grafana, pgweb, RedisInsight) plus `make ai`, `make worker`, `make api`, `make web` on the host. All healthy.
+- Wrote Om a manual test plan (chat) against **live data**: login per role (RBAC), lookups, the two-turn cancel, reschedule, refund status, escalation, the gate refusing a first-turn cancel, the retry queue under `make chaos S=hard_down`, traces in Jaeger, and the MCP server refusing calls without its secret.
+- **Gotcha to remember:** bookings are on real flights departing *today*, so test PNRs go stale within hours; pick fresh ones from pgweb (`bookings` joined to `flights`, `scheduled_departure > now()`). Cancelling uses up test bookings for good; `make db-reset` restores them but also wipes the AirLabs quota ledger (§19 #22c).
+
+### 2026-12-10: Real-time calls, planned (no code yet)
+
+Om asked for real-time calls instead of hold-to-talk. Plan discussed, waiting on two decisions (browser-first vs phone-first; hand-built vs Pipecat):
+- **What changes:** audio streams continuously over a WebSocket. Voice activity detection (Silero VAD) decides when the caller has finished (~600ms of silence). The existing `run_turn` runs unchanged per utterance. The reply is spoken sentence by sentence as the LLM streams. **Barge-in:** if the caller talks over the bot, playback stops.
+- **Gate subtlety (the interview-worthy part):** the gate is turn-based and assumes the customer *heard* the readback. With barge-in, a booking may only count as "read back" if that audio actually finished playing (the client reports how far playback got), not merely because the text was generated. This is why §19 #29 said push-to-talk was deliberate.
+- **Auth path:** the browser can't reach the AI service (loopback only), so the WebSocket goes through the Node API, which checks the JWT first and then proxies.
+- **Phone calls** (Twilio Media Streams, 8kHz μ-law over a WebSocket) need a public `wss://` URL. Locally a free tunnel (cloudflared) works; for real, it waits for deployment.
+
+### 2026-12-10: Real-time calls in the browser (Pipecat), phone calls next
+
+**Decided by Om:** real-time calls in the browser *and* by phone, built with
+**Pipecat** (not by hand). Browser first; phone is next (needs a phone provider).
+
+**What we built:**
+- **Pipecat 1.18 in the AI service** (`app/realtime/`): `SmallWebRTCTransport`
+  for the browser, Silero VAD inside Pipecat's user aggregator for turn-taking
+  and interruptions, our Groq STT / Piper TTS wrapped as Pipecat services
+  (`services.py`), and **`VoiceOpsBrain`** in place of an LLM service: it runs the
+  ordinary `run_turn` per utterance. `PlaybackTracker` after the output transport
+  reports which replies really played.
+- **Shared turn path** (`orchestrator/session.py`): load state / run / persist,
+  moved out of the HTTP route so text, hold-to-talk and real-time can't drift.
+- **Signalling through the platform API** (`/api/voice/realtime/offer`, POST +
+  PATCH, `voice:use`): the AI service stays loopback-only. The API remembers
+  which user owns each `pc_id`, so nobody can renegotiate someone else's call (403).
+- **Dashboard Console:** "Live call" mode (default) next to "Hold to talk". Plain
+  browser WebRTC (`lib/realtime.ts`, no Pipecat JS SDK), echo cancellation on,
+  live status (your turn / listening / agent speaking), the same transcript
+  cards with tool calls and gate status, and a notice when a readback is interrupted.
+- **Metric:** `voiceops_realtime_events_total{channel,event}`: connected,
+  disconnected, interrupted, readback_unheard, stale_dropped, turn_failed.
+- **Tests:** 13 brain unit tests; `make test-realtime` phones the agent over real
+  WebRTC (aiortc) with a Piper-voiced scripted caller.
+
+**Faced → fixed:**
+- **Pipecat 1.x renamed its core** (`PipelineTask` → `PipelineWorker`, runner →
+  `WorkerRunner`; VAD now lives in the user aggregator). Online examples are 0.x.
+  → Read the installed package's own CLI templates, which are current.
+- **The gate assumed "read back" = "heard".** Barge-in breaks that. → Track
+  playback: a reply counts only if its end marker came out of the output
+  transport (which holds non-audio frames behind the audio before them). An
+  interrupted readback revokes the bookings that turn made confirmable.
+  Verified live: interrupted readback → logged "not confirmable" → "yes, cancel
+  it" → `CONFIRMATION_REQUIRED`, booking still CONFIRMED.
+- **Interruptions cancel a processor's work.** A turn cut off after a cancel but
+  before saving would lose the record (the §19 #25d class of bug). → Each turn
+  runs as its own task, outside the interruption's reach; turns are serialised.
+- **Caller speaks while the agent thinks** → stale answers are dropped *and not
+  saved* (so the gate state matches what was heard), unless they changed
+  something; the caller's words are answered together on the next turn.
+- **How to test WebRTC without a browser?** → aiortc as a scripted caller: Piper
+  speaks a timeline of phrases into one track; the data channel's RTVI events are
+  checked. Also transcribed the *recorded* agent audio back through Groq: word
+  for word, so the audio path is really intact.
+- **Test bookings Whisper can't hear** (Piper's voice): "O" → "0", "4" → "for",
+  "MUVFPG" → "MUV as FPG". → The scripted test picks a letters-only reference
+  without O/I/S and spells it. Same family as §19 #25i.
+- **Found a real orchestrator weakness** in a live call: history keeps prose, not
+  tool arguments → §19 #25j (logged, not fixed).
+- Pipecat's settings validation logged errors for our adapters → declared
+  their settings; Pipecat pulled protobuf 7 → 6, checked the OTel exporter still works.
+
+**Verified:** `make test` 8/8 (266 tests), `make lint` clean, `make test-realtime`
+2/2, a live call through the API with a real login (401 without, 403 on someone
+else's call). Not verified by me: the dashboard UI in a real browser (Om tests it).
+
+**Next: phone calls.** Same pipeline, a different transport (Twilio-style media
+stream over a WebSocket, 8kHz). Needs a phone provider account and a public
+`wss://` URL (a free tunnel for now). Waiting on Om's choice of provider.

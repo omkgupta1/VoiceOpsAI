@@ -25,7 +25,7 @@ NODE_ENV_SETUP := export PATH="$$HOME/.local/share/fnm/aliases/default/bin:$$PAT
 
 .PHONY: help doctor setup models up down restart ps logs psql redis clean nuke \
         vendor traces grafana metrics test-trace \
-        test test-unit test-integration test-load lint lint-fix \
+        test test-unit test-integration test-load test-realtime lint lint-fix \
         migrate migrate-status seed reference db-reset chaos chaos-status chaos-off \
         sync-flights flights-status \
         ai eval test-gate test-voice worker queue test-queue api test-rbac web
@@ -152,6 +152,9 @@ test-gate: ## Verify the confirmation gate still blocks unconfirmed booking chan
 
 test-voice: ## Speak questions at the agent and check it hears and acts on them
 	@cd $(AI_DIR) && uv run python test_voice_loop.py
+
+test-realtime: ## Phone the agent over WebRTC: hands-free turn + barge-in during a readback (needs make ai)
+	@cd $(AI_DIR) && uv run python test_realtime_call.py
 
 web: ## Run the servicing dashboard
 	@cd $(WEB_DIR) && $(NODE_ENV_SETUP) && npm run dev

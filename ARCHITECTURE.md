@@ -143,6 +143,16 @@ This is the heart of the project. It is written from raw Redis commands on purpo
 | `tools/mcp.py` | Fetches the 9 tools from the MCP tool server at startup and calls them over MCP. Decides *itself* which tools are dangerous (fails closed), uses a fresh MCP client per call (survives tool-server restarts), and turns every network failure into a normal tool result. |
 | `tools/confirmation.py` | Signs the gate's approval: an HMAC token bound to one tool, one booking, one minute. A copy of the tool server's verifier, kept identical by tests. |
 
+**Real-time calls — talk without a button (Pipecat)**
+
+| File | What it does |
+|---|---|
+| `realtime/pipeline.py` | One call as a Pipecat pipeline: mic audio → STT → turn detection (Silero VAD) → brain → TTS → speaker. The same pipeline will serve phone calls; only the transport changes. |
+| `realtime/brain.py` | Where a Pipecat app would put its LLM. Runs our normal `run_turn` (flows, MCP tools, the gate) for each thing the caller says. Also: undoes a booking readback the caller interrupted, drops an answer the caller talked over (unless it changed something), never lets an interruption cut a turn in half. |
+| `realtime/services.py` | Our own Groq STT and Piper TTS, wrapped as Pipecat services, so one set of providers serves every channel. |
+| `realtime/routes.py` | WebRTC signalling: the browser's offer in, our answer out. The audio then flows peer to peer. |
+| `orchestrator/session.py` | Load a call's state, run a turn, save it. Shared by text, hold-to-talk and real-time, so the gate's state can't drift between them. |
+
 **Flows — narrowing what the AI can do**
 
 | File | What it does |
@@ -157,6 +167,8 @@ This is the heart of the project. It is written from raw Redis commands on purpo
 |---|---|
 | `eval_tools.py` | Measures how often the model picks the right tool **with the right arguments**, each case replayed with the conversation that leads to it. How prompt changes were proven, not guessed. |
 | `test_voice_loop.py` | Speaks real audio at the agent, end to end. Needs the real model. |
+| `test_realtime_call.py` | `make test-realtime`: phones the agent over real WebRTC with a scripted caller. Checks a hands-free answer, and that interrupting a readback stops the gate from counting it. |
+| `tests/test_realtime.py` | The real-time rules on their own: interrupted readback revoked, stale answers dropped, changes never dropped. |
 | `tests/test_gate.py` | Proves the confirmation gate blocks unconfirmed booking changes. |
 | `tests/test_mcp_client.py` | The MCP adapter against a real in-process MCP server: schemas, fail-closed "dangerous" decision, error mapping, unreachable server, wrong secret. |
 | `tests/test_mcp_live.py` | Against the running tool server (`make up`): the real tool list, and that a cancel without the gate's token is refused. |
@@ -526,6 +538,33 @@ the model, the tools, and every retry, nested under one another.
 are two separate mysteries. With it, they're one clickable line.
 
 `make test-trace` proves it in one command.
+
+---
+
+### Flow 7 — A real-time call (no button)
+
+```
+  Dashboard: "Start call"
+      │  WebRTC offer ──► Platform API (checks login, remembers who owns the call)
+      │                     └──► AI service /v1/realtime/offer ──► answer
+      ▼
+  Audio flows both ways, peer to peer, continuously
+      │
+      ├─ Silero VAD: "they stopped talking" (~0.8s of quiet)
+      ├─ Groq STT on that one utterance
+      ├─ brain → run_turn (same flows, MCP tools, gate as a typed turn)
+      └─ Piper speaks the reply, sentence by sentence
+             │
+             └─ caller talks over it? → playback stops at once (barge-in)
+                   and if that reply was a booking readback,
+                   the gate forgets it: they never heard it.
+```
+
+**The gate under barge-in.** "Read back on an earlier turn" used to mean "the
+text was generated". In a live call that's not the same as "heard". The reply's
+end marker only comes out of the speaker side after its audio has played, so
+the brain knows whether a readback finished. If it didn't, the booking is not
+confirmable, and "yes, cancel it" is refused. Verified with `make test-realtime`.
 
 ---
 

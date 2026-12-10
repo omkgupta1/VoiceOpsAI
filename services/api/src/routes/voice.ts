@@ -20,12 +20,12 @@ const AI = config.aiServiceUrl.replace(/\/$/, '');
 async function forward(
   request: FastifyRequest,
   path: string,
-  init: { body: string | Buffer; contentType: string },
+  init: { body: string | Buffer; contentType: string; method?: 'POST' | 'PATCH' },
 ): Promise<{ status: number; body: unknown }> {
   const user = request.user as TokenPayload;
   try {
     const response = await fetch(`${AI}${path}`, {
-      method: 'POST',
+      method: init.method ?? 'POST',
       headers: {
         'content-type': init.contentType,
         // Carried through so a turn in the AI service's logs can be tied back to
@@ -51,6 +51,24 @@ async function forward(
       },
     };
   }
+}
+
+/**
+ * Which operator owns each real-time call's peer connection.
+ *
+ * WebRTC signalling is two requests (the offer, then trickled ICE candidates)
+ * and a later renegotiation can name an existing connection by `pc_id`. Without
+ * this, any user with `voice:use` who learned a `pc_id` could renegotiate
+ * someone else's call. In memory: one API instance, and a lost entry only means
+ * that one call cannot renegotiate. Several instances would need this in Redis.
+ */
+const realtimeOwners = new Map<string, string>();
+const MAX_TRACKED_CALLS = 1000;
+
+function forbidden(reply: import('fastify').FastifyReply) {
+  return reply.code(403).send({
+    error: { code: 'NOT_YOUR_CALL', message: 'That call belongs to someone else', retryable: false },
+  });
 }
 
 export async function voiceRoutes(app: FastifyInstance): Promise<void> {
@@ -83,6 +101,43 @@ export async function voiceRoutes(app: FastifyInstance): Promise<void> {
     const { status, body } = await forward(request, '/v1/turn/audio', {
       body: request.body as Buffer,
       contentType,
+    });
+    return reply.code(status).send(body);
+  });
+
+  // ---- Real-time calls (WebRTC signalling; the audio itself is peer to peer) ----
+
+  app.post('/api/voice/realtime/offer', { preHandler: requires('voice:use') }, async (request, reply) => {
+    const user = request.user as TokenPayload;
+    const offer = (request.body ?? {}) as { pc_id?: string };
+    if (offer.pc_id && realtimeOwners.get(offer.pc_id) !== user.sub) {
+      return forbidden(reply);
+    }
+    const { status, body } = await forward(request, '/v1/realtime/offer', {
+      body: JSON.stringify(offer),
+      contentType: 'application/json',
+    });
+    const pcId = (body as { pc_id?: string } | null)?.pc_id;
+    if (status === 200 && pcId) {
+      if (realtimeOwners.size >= MAX_TRACKED_CALLS) {
+        // Oldest first: Map iterates in insertion order.
+        realtimeOwners.delete(realtimeOwners.keys().next().value as string);
+      }
+      realtimeOwners.set(pcId, user.sub);
+    }
+    return reply.code(status).send(body);
+  });
+
+  app.patch('/api/voice/realtime/offer', { preHandler: requires('voice:use') }, async (request, reply) => {
+    const user = request.user as TokenPayload;
+    const patch = (request.body ?? {}) as { pc_id?: string };
+    if (!patch.pc_id || realtimeOwners.get(patch.pc_id) !== user.sub) {
+      return forbidden(reply);
+    }
+    const { status, body } = await forward(request, '/v1/realtime/offer', {
+      body: JSON.stringify(patch),
+      contentType: 'application/json',
+      method: 'PATCH',
     });
     return reply.code(status).send(body);
   });

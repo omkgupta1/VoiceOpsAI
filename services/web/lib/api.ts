@@ -135,6 +135,12 @@ export const api = {
     if (callId) form.append('call_id', callId);
     return request<TurnResponse>('/api/voice/turn/audio', { method: 'POST', body: form });
   },
+
+  realtimeOffer: (sdp: string, type: string) =>
+    request<{ sdp: string; type: string; pc_id: string }>('/api/voice/realtime/offer', {
+      method: 'POST',
+      body: JSON.stringify({ sdp, type }),
+    }),
 };
 
 // ---------- Shapes returned by the API ----------
