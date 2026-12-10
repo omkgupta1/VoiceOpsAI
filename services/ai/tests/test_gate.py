@@ -9,10 +9,15 @@ and cancelled it in a single breath (ADR 0004).
 Two conditions must both hold before a mutating tool runs:
 
   1. the booking's details were read back on an earlier turn of this call, and
-  2. no other tool has run yet this turn.
+  2. nothing else has run yet this turn, apart from read-only lookups of that
+     same booking.
 
-Either alone is insufficient. (1) without (2) lets the model look up and cancel
-in one breath; (2) without (1) lets it cancel a booking never described to anyone.
+Either alone is insufficient. (1) without (2) lets the model wander off and then
+cancel; (2) without (1) lets it look a booking up and cancel it in one breath.
+
+(2) was once "no other tool at all". That deadlocked real conversations: the
+model re-ran get_booking on the customer's "yes" turn, the change was blocked,
+it read the booking back again, the customer said yes again, and so on.
 """
 
 from __future__ import annotations
@@ -64,6 +69,71 @@ async def test_consent_is_per_booking_not_per_call(scripted, call, blocked) -> N
         informed_bookings={"ABC123"},
     )
 
+    assert "cancel_booking" in blocked(result)
+
+
+async def test_rechecking_an_agreed_booking_on_the_yes_turn_is_allowed(
+    scripted, call, executed, blocked
+) -> None:
+    """The deadlock, as a regression test: re-reading a booking already agreed to."""
+    result = await run_turn(
+        "yes, go ahead",
+        llm=scripted(
+            [call("get_booking", pnr="ABC123"),
+             call("get_reschedule_options", pnr="ABC123"),
+             call("reschedule_booking", pnr="ABC123", flight_number="SG584")],
+            "Done, you're on SG584.",
+        ),
+        informed_bookings={"ABC123"},
+    )
+
+    assert "reschedule_booking" in executed(result), f"it was blocked: {blocked(result)}"
+    assert result.awaiting_confirmation is False
+
+
+async def test_an_unrelated_tool_before_the_change_blocks_it(scripted, call, blocked) -> None:
+    """Allowing re-checks must not let the model do something else first and then act."""
+    result = await run_turn(
+        "is AI858 on time?",
+        llm=scripted(
+            [call("check_flight_status", flight_number="AI858"),
+             call("cancel_booking", pnr="ABC123")],
+            "Cancelled.",
+        ),
+        informed_bookings={"ABC123"},
+    )
+
+    assert "cancel_booking" in blocked(result)
+
+
+async def test_looking_up_another_booking_before_the_change_blocks_it(
+    scripted, call, blocked
+) -> None:
+    result = await run_turn(
+        "yes",
+        llm=scripted(
+            [call("get_booking", pnr="XYZ789"), call("cancel_booking", pnr="ABC123")],
+            "Cancelled.",
+        ),
+        informed_bookings={"ABC123", "XYZ789"},
+    )
+
+    assert "cancel_booking" in blocked(result)
+
+
+async def test_only_one_change_per_yes(scripted, call, executed, blocked) -> None:
+    """One agreement buys one change, even on the same booking."""
+    result = await run_turn(
+        "yes",
+        llm=scripted(
+            [call("reschedule_booking", pnr="ABC123", flight_number="SG584"),
+             call("cancel_booking", pnr="ABC123")],
+            "Done.",
+        ),
+        informed_bookings={"ABC123"},
+    )
+
+    assert "reschedule_booking" in executed(result)
     assert "cancel_booking" in blocked(result)
 
 

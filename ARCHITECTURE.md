@@ -421,8 +421,12 @@ tools sat behind a network port, anything that reached that port could call
 
 | Missing check | What goes wrong |
 |---|---|
-| No "read back earlier" | It cancels a booking you were never told about |
-| No "nothing ran this turn" | It looks up *and* cancels in one breath — the original bug |
+| No "read back earlier" | It looks up *and* cancels in one breath (the original bug), or cancels a booking you were never told about |
+| No "nothing else ran this turn" | It checks something unrelated, then acts on a "yes" you gave turns ago |
+
+Re-reading the *same* booking on the "yes" turn is allowed: models do it to
+double-check, and blocking it once trapped a customer in an endless
+"shall I go ahead?" loop.
 
 The gate is **code, not a prompt instruction**. A model can be talked out of an
 instruction. It cannot be talked out of an `if` statement.

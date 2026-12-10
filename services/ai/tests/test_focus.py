@@ -80,8 +80,10 @@ def test_the_brief_keeps_the_usual_checks() -> None:
     text = focus.brief(TRIP)
     assert "1P0R3C" in text and "30 min late" in text and "refundable fare" in text
     # Pinning a booking is not permission to change it.
-    assert "call get_booking on 1P0R3C before changing anything" in text
+    assert "get_booking once before changing anything" in text
     assert "explicit yes" in text
+    # ...but not to re-check on the "yes" turn, which used to deadlock the gate.
+    assert "without looking it up again" in text
 
 
 async def test_a_new_call_is_pinned_and_opens_with_the_question(db) -> None:

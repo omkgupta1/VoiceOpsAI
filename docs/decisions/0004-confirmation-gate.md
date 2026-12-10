@@ -24,9 +24,18 @@ only when both conditions hold:
 1. The booking's details have been read back to the customer on an **earlier
    turn** of this call (recorded by a successful `get_booking` or
    `get_reschedule_options`).
-2. **No other tool has run yet in this turn**, so the call is a direct response to
-   what the customer just said, rather than the tail of a lookup the model
-   performed on its own initiative.
+2. **Nothing else has run yet in this turn**, except read-only lookups of that
+   same booking, so the call is a direct response to what the customer just
+   said, rather than the tail of something the model did on its own initiative.
+
+   *Amended Dec 2026.* This first read "no other tool has run". That deadlocked
+   real conversations: models often re-run `get_booking` on the customer's "yes"
+   turn to double-check, so the change was blocked, the agent read the booking
+   back again, the customer said yes again, and it never ended. Re-reading a
+   booking the customer already agreed to adds no risk; the hole condition 2
+   exists for (look up for the first time, then change) is closed by condition 1,
+   which counts only bookings read back *before* this turn began. Anything else
+   first (another booking, a flight-status check, a second change) still blocks.
 
 When blocked, the tool does not run. The model receives a `CONFIRMATION_REQUIRED`
 result instructing it to describe the change and ask, and the turn is flagged
@@ -39,10 +48,10 @@ informed set, so a second change requires a fresh lookup and a fresh agreement.
 
 Either alone is insufficient:
 
-- Condition 1 without 2 permits look-up-and-cancel in a single breath — the
-  original bug exactly.
-- Condition 2 without 1 permits cancelling a booking whose details the customer
-  has never heard.
+- Condition 1 without 2 lets the model do something unrelated and then change a
+  booking the customer agreed to some turns ago.
+- Condition 2 without 1 permits look-up-and-cancel in a single breath (the
+  original bug exactly), or cancelling a booking the customer has never heard.
 
 ## Consequences
 

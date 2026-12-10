@@ -260,8 +260,8 @@ TTS 640–1,120 ms; total ~3.6–8 s. In the trace from `make test-trace`:
 - Turn 1: "What's my booking UYO57P?" → `get_booking` succeeds → `UYO57P` is
   added to `informed_bookings` → agent reads details back.
 - Turn 2: "Yes, cancel it" → `cancel_booking(UYO57P)` → the gate checks:
-  (1) was it read back on an **earlier** turn? yes. (2) has **no other tool run
-  this turn**? yes → allowed → cancelled. The PNR is removed from the informed
+  (1) was it read back on an **earlier** turn? yes. (2) has **nothing else run this
+  turn** (re-reading UYO57P itself is fine)? yes → allowed → cancelled. The PNR is removed from the informed
   set ("consent is spent on use").
 - Saying "cancel UYO57P" as your **first** message → blocked → the model receives
   `CONFIRMATION_REQUIRED` and is told to read the details back first.
@@ -511,7 +511,10 @@ orchestrator's loop walked past it on iteration 2.
 **The rule (in code, `turn.py`):** a tool with `mutating=True` runs only if **both**:
 1. the booking's PNR is in `informed_bookings`, i.e. it was read back via a
    **successful** `get_booking` or `get_reschedule_options` on an **earlier turn**, and
-2. `executed_this_turn == 0`: no other tool has executed yet in this turn.
+2. nothing else has executed yet this turn, apart from read-only lookups of
+   that same booking (`ran_this_turn`). Originally `executed_this_turn == 0`;
+   loosened in Dec 2026 after it deadlocked a real conversation (see the
+   2026-12-10 "stuck on the confirmation gate" entry).
 
 | Missing check | Hole |
 |---|---|
@@ -521,6 +524,7 @@ orchestrator's loop walked past it on iteration 2.
 **When blocked:** the tool does **not** run. The model receives a tool message:
 - `_NEEDS_READBACK`: "CONFIRMATION_REQUIRED: nothing has been changed. You have not yet read this booking's details back…"
 - `_SAME_TURN`: "…You have just looked this booking up, so the customer has not heard the details yet…"
+- `_NOT_ALONE`: "…Something else was done this turn before this change… on their yes call this tool straight away, before anything else."
 
 The turn is flagged `awaiting_confirmation=True`, the invocation is recorded with
 `error_code=CONFIRMATION_REQUIRED`, and the metric
@@ -2884,8 +2888,9 @@ without the customer reading out the PNR.
   the PNR out (hard to follow by ear); chat shows it.
 - The PNR is stored in `calls.metadata.focus_pnr`, and every later turn's brief
   includes the booking. The brief tells the model to use that PNR without asking
-  for it, but still to call `get_booking` and read back any change for an
-  explicit yes. **Pinning a booking is not permission to change it.** The
+  for it, but still to look it up once with `get_booking` and read back any
+  change for an explicit yes (and, since the fix below, not to look it up
+  again on the "yes" turn). **Pinning a booking is not permission to change it.** The
   confirmation gate is untouched.
 - `GET /api/voice/focus/:pnr` previews the line, so the chat shows the
   question at once with one-tap **Yes, this flight** / **No, something else**.
@@ -2906,3 +2911,66 @@ without the customer reading out the PNR.
 - In the browser: trip drawer → banner → question with Yes/No → answer. No
   sideways scroll, no page jump.
 
+
+## 2026-12-10: Rebooking stuck on the confirmation gate (an endless "shall I go ahead?")
+
+**What happened:** Om tested "cancel this flight and move me to that one" from
+the flight-context chat (Imran, 9CS6GU, AI2850 → AI2642). The agent read the
+change back and asked for a yes. Om said yes, then yes again, then "yes, cancel
+and rebook AI2642", and every time the agent read the same thing back and asked
+again. Nothing was ever changed.
+
+**How we found it:** the `conversations` table records every tool call per
+turn. Every "yes" turn showed the same three calls:
+
+    get_booking:ok, get_reschedule_options:ok, reschedule_booking:CONFIRMATION_REQUIRED
+
+`calls.metadata.informed_bookings` already held `9CS6GU`, so condition 1 (read
+back on an earlier turn) was satisfied. It was condition 2 that blocked:
+"no other tool has run this turn". On each "yes" the model re-checked the
+booking and the options first, which tripped the rule. The model was then told
+"you just looked this up, read it back and ask", so it did, and the customer
+said yes again. That's a deadlock. The model will never stop double-checking on
+its own, and the gate never lets a double-check through.
+
+**Why the model re-checked every time:** partly the model's own habit, and
+partly our own words. The flight-context brief added earlier the same day said
+"Still call get_booking on {pnr} before changing anything", which the model read
+as "before *every* change attempt".
+
+**The fix (two parts):**
+1. **Gate rule, `orchestrator/turn.py`.** Condition 2 is now "nothing else ran
+   this turn *except read-only lookups of this same booking*". Condition 1 now
+   checks `informed_before` (the set as it stood when the turn began), not the
+   live set, so looking a booking up for the first time and changing it in the
+   same breath is still refused, by condition 1 instead of condition 2. Still
+   blocked: an unrelated tool first (e.g. flight status), a lookup of another
+   booking first, and a second change in the same turn (new `_NOT_ALONE`
+   message). Each executed tool is recorded in `ran_this_turn` as
+   (booking, mutated?).
+2. **Brief wording, `core/focus.py`.** It now says "look it up with get_booking
+   **once** before changing anything … when they say yes, make the change
+   straight away without looking it up again."
+
+**Why this doesn't weaken the safety property:** the property is "the customer
+heard the details and then agreed". Re-reading a booking they already heard
+about and agreed to adds no risk; the only thing that matters is that it was
+read back on an earlier turn, and that the change isn't the tail of some other
+action. Both are still enforced in code.
+
+**Tests:** 4 new gate tests: the deadlock as a regression (re-check then
+reschedule on the yes turn → runs), unrelated tool first → blocked, another
+booking looked up first → blocked, two changes on one yes → second blocked. The
+original "look up and cancel in one turn" test still passes, now caught by
+condition 1. `make test` 8/8, `make lint` clean. Docs: ADR 0004 amended,
+ARCHITECTURE.md gate table updated.
+
+**Not verified live:** a successful rebook changes real data, so it's left for
+Om to retry in the UI rather than run from a script.
+
+**Interview angle:** a safety rule that is too strict is not "extra safe"; it
+produces a different failure (here, a customer who can never get the thing
+done, and will hang up or escalate). Write the rule against the property you
+actually want ("heard it, then agreed"), not against a proxy ("no tool ran")
+that happened to match it in the first incident. And keep per-turn tool logs:
+the bug was obvious within one query.

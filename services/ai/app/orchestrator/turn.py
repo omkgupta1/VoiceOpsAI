@@ -159,6 +159,13 @@ _SAME_TURN = (
     "and ask them to confirm. Call this tool only after they answer."
 )
 
+_NOT_ALONE = (
+    "CONFIRMATION_REQUIRED: nothing has been changed. Something else was done "
+    "this turn before this change, so it no longer answers what the customer just "
+    "agreed to. Tell them what happened, ask them to confirm the change again, "
+    "and on their yes call this tool straight away, before anything else."
+)
+
 
 async def run_turn(
     user_message: str,
@@ -192,8 +199,13 @@ async def run_turn(
     awaiting_confirmation = False
     queued_jobs: list[dict[str, Any]] = []
     informed: set[str] = set(informed_bookings or ())
+    # Bookings the customer had heard about before this turn began. Only these
+    # can be changed now: one first described this turn has not been agreed to.
+    informed_before: frozenset[str] = frozenset(informed)
     # Tools that actually executed this turn, as opposed to ones that were blocked.
     executed_this_turn = 0
+    # What ran this turn, as (booking it concerned, whether it changed anything).
+    ran_this_turn: list[tuple[str, bool]] = []
     provider = model = ""
     models_used: list[str] = []
     truncated = False
@@ -267,14 +279,22 @@ async def run_turn(
             #
             #   1. The customer has already had this booking's details read back
             #      to them, on an earlier turn of this call.
-            #   2. No other tool has run yet this turn, so the call is a direct
-            #      response to what the customer just said rather than the tail
-            #      of a lookup the model performed on its own initiative.
+            #   2. Nothing else has happened yet this turn, except read-only
+            #      lookups of this same booking. So the call is a direct response
+            #      to what the customer just said, not the tail of some other
+            #      action the model took on its own initiative.
             #
             # Together those mean the customer heard what would happen and then
             # asked for it. Either alone is not enough: (1) without (2) lets the
-            # model look up and cancel in one breath, and (2) without (1) lets it
-            # cancel a booking the customer has never had described to them.
+            # model wander off and cancel, and (2) without (1) lets it cancel a
+            # booking the customer has never had described to them.
+            #
+            # (2) used to be "no other tool at all", which deadlocked: models
+            # routinely re-run get_booking on the "yes" turn to double-check, the
+            # change was blocked, they read it back again, the customer said yes
+            # again, forever. Re-reading a booking already agreed to does not
+            # weaken consent; looking one up for the first time and changing it
+            # in the same breath is what (1) still refuses.
             #
             # Enforced here, not in the prompt, because an irreversible action
             # cannot rest on a model choosing to comply. The first version of
@@ -283,17 +303,18 @@ async def run_turn(
             if tool is not None and tool.mutating:
                 pnr = str(call.arguments.get("pnr", "")).upper()
                 blocked_reason = None
-                if executed_this_turn > 0:
-                    blocked_reason = _SAME_TURN
-                elif pnr not in informed:
-                    blocked_reason = _NEEDS_READBACK
+                if pnr not in informed_before:
+                    # Surfaced this turn: read back, but not yet agreed to.
+                    blocked_reason = _SAME_TURN if pnr in informed else _NEEDS_READBACK
+                elif any(mutated or about != pnr for about, mutated in ran_this_turn):
+                    blocked_reason = _NOT_ALONE
 
                 if blocked_reason is not None:
                     awaiting_confirmation = True
                     # Counted so the gate is observable. A structural rule that
                     # nobody can see firing is one nobody notices has stopped.
                     metrics.confirmation_gate_total.labels(
-                        "same_turn" if blocked_reason is _SAME_TURN else "needs_readback"
+                        "needs_readback" if blocked_reason is _NEEDS_READBACK else "same_turn"
                     ).inc()
                     metrics.tool_calls_total.labels(call.name, "blocked").inc()
                     invocations.append(
@@ -365,6 +386,9 @@ async def run_turn(
                 ).inc()
 
             executed_this_turn += 1
+            ran_this_turn.append(
+                (str(call.arguments.get("pnr", "")).upper(), bool(tool and tool.mutating))
+            )
 
             # A confirmed change that failed for a transient reason is handed to
             # the queue rather than lost. The customer already said yes; the

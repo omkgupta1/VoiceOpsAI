@@ -97,9 +97,10 @@ def brief(trip: dict[str, Any]) -> str:
         f"{'; '.join(facts)}. You opened by asking whether their question is about this "
         f"flight. If they say yes, or simply go on to ask about it, then {pnr} is the "
         "booking they mean: use it for every lookup and change without asking them for "
-        f"the reference. Still call get_booking on {pnr} before changing anything, and "
-        "read any cancellation or change back and wait for an explicit yes, exactly as "
-        "usual. If they say no, ask what they need help with and carry on as normal."
+        f"the reference. Look it up with get_booking once before changing anything, "
+        "read the cancellation or change back and wait for an explicit yes, exactly as "
+        "usual. When they say yes, make the change straight away without looking it "
+        "up again. If they say no, ask what they need help with and carry on as normal."
     )
 
 
