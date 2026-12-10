@@ -14,6 +14,10 @@ Host and Origin checks):
     service's gate (`confirmation.py`), passed in the request's `_meta`. So a
     caller that gets past the bearer secret still cannot change a booking the
     gate did not approve.
+  * Booking tools act for whoever the AI service says the conversation belongs
+    to (`_meta` key `voiceops/customer`, from the customer's login). Present,
+    the flight service only finds that customer's bookings, and a mutating
+    call's confirmation token must have been minted for that same customer.
   * Unknown arguments are rejected before any handler runs. Validation would
     otherwise silently drop them, and a tool being called with arguments it was
     never designed for is worth refusing loudly.
@@ -38,6 +42,8 @@ from app.results import ToolResult
 
 # Where a mutating call carries the gate's approval.
 CONFIRMATION_META_KEY = "voiceops/confirmation"
+# Which customer the conversation is for; absent for staff.
+CUSTOMER_META_KEY = "voiceops/customer"
 
 
 def _arg(tool: str, name: str) -> Any:
@@ -86,11 +92,18 @@ def _register(fn, annotations: ToolAnnotations) -> None:
                  annotations=annotations)
 
 
+def _customer(ctx: Context) -> str | None:
+    meta = ctx.request_context.meta
+    value = meta.get(CUSTOMER_META_KEY) if meta else None
+    return value if isinstance(value, str) and value else None
+
+
 def _confirmed(ctx: Context, tool: str, pnr: str) -> ToolResult | None:
     """A failure to return in place of running `tool`, or None if the gate approved it."""
     meta = ctx.request_context.meta
     token = meta.get(CONFIRMATION_META_KEY) if meta else None
-    reason = verify(settings.tools_confirmation_secret, token, tool, pnr)
+    reason = verify(settings.tools_confirmation_secret, token, tool, pnr,
+                    customer=_customer(ctx) or "")
     if reason is None:
         return None
     metrics.mcp_refused_total.labels("confirmation_required").inc()
@@ -110,20 +123,22 @@ async def check_flight_status(
     return (await flight.check_flight_status(flight_number)).to_mcp()
 
 
-async def get_booking(pnr: Annotated[str, _arg("get_booking", "pnr")]) -> CallToolResult:
-    return (await flight.get_booking(pnr)).to_mcp()
+async def get_booking(
+    pnr: Annotated[str, _arg("get_booking", "pnr")], ctx: Context,
+) -> CallToolResult:
+    return (await flight.get_booking(pnr, _customer(ctx))).to_mcp()
 
 
 async def get_reschedule_options(
-    pnr: Annotated[str, _arg("get_reschedule_options", "pnr")],
+    pnr: Annotated[str, _arg("get_reschedule_options", "pnr")], ctx: Context,
 ) -> CallToolResult:
-    return (await flight.get_reschedule_options(pnr)).to_mcp()
+    return (await flight.get_reschedule_options(pnr, _customer(ctx))).to_mcp()
 
 
 async def check_refund_status(
-    pnr: Annotated[str, _arg("check_refund_status", "pnr")],
+    pnr: Annotated[str, _arg("check_refund_status", "pnr")], ctx: Context,
 ) -> CallToolResult:
-    return (await flight.check_refund_status(pnr)).to_mcp()
+    return (await flight.check_refund_status(pnr, _customer(ctx))).to_mcp()
 
 
 async def escalate_to_human(
@@ -152,7 +167,7 @@ async def cancel_booking(
 ) -> CallToolResult:
     if (refused := _confirmed(ctx, "cancel_booking", pnr)) is not None:
         return refused.to_mcp()
-    return (await flight.cancel_booking(pnr)).to_mcp()
+    return (await flight.cancel_booking(pnr, _customer(ctx))).to_mcp()
 
 
 async def reschedule_booking(
@@ -162,7 +177,7 @@ async def reschedule_booking(
 ) -> CallToolResult:
     if (refused := _confirmed(ctx, "reschedule_booking", pnr)) is not None:
         return refused.to_mcp()
-    return (await flight.reschedule_booking(pnr, flight_number)).to_mcp()
+    return (await flight.reschedule_booking(pnr, flight_number, _customer(ctx))).to_mcp()
 
 
 for _fn in (check_flight_status, get_booking, get_reschedule_options, check_refund_status,

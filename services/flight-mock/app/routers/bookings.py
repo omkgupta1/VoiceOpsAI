@@ -13,7 +13,7 @@ import string
 import uuid
 from datetime import UTC, datetime, timedelta
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Header
 from pydantic import BaseModel
 
 from app import errors
@@ -38,7 +38,14 @@ BOOKING_SELECT = """
     LEFT JOIN airports o ON o.iata = f.origin
     LEFT JOIN airports d ON d.iata = f.destination
     WHERE upper(b.pnr) = upper(%s)
+      AND (%s::uuid IS NULL OR b.customer_id = %s::uuid)
 """
+
+# Who is asking, when it's a customer (set by the tool server from the
+# logged-in customer). Absent for staff and for background jobs, who may see
+# any booking. A booking that isn't theirs is "not found", never "forbidden":
+# saying it exists would let anyone probe which references are real.
+CustomerScope = Header(None, alias="X-VoiceOps-Customer")
 
 
 class RescheduleRequest(BaseModel):
@@ -81,21 +88,31 @@ def _shape(row: dict) -> dict:
     }
 
 
-async def _load(pnr: str) -> dict:
-    row = await fetch_one(BOOKING_SELECT, (pnr,))
+def _scope(customer: str | None) -> str | None:
+    if not customer:
+        return None
+    try:
+        return str(uuid.UUID(customer))
+    except ValueError:
+        raise errors.invalid_identifier("X-VoiceOps-Customer", customer) from None
+
+
+async def _load(pnr: str, customer: str | None = None) -> dict:
+    scope = _scope(customer)
+    row = await fetch_one(BOOKING_SELECT, (pnr, scope, scope))
     if row is None:
         raise errors.booking_not_found(pnr)
     return row
 
 
 @router.get("/{pnr}")
-async def get_booking(pnr: str) -> dict:
-    return _shape(await _load(pnr))
+async def get_booking(pnr: str, customer: str | None = CustomerScope) -> dict:
+    return _shape(await _load(pnr, customer))
 
 
 @router.post("/{pnr}/cancel")
-async def cancel_booking(pnr: str) -> dict:
-    row = await _load(pnr)
+async def cancel_booking(pnr: str, customer: str | None = CustomerScope) -> dict:
+    row = await _load(pnr, customer)
 
     if row["status"] == "CANCELLED":
         raise errors.already_cancelled(pnr)
@@ -149,8 +166,8 @@ async def cancel_booking(pnr: str) -> dict:
 
 
 @router.get("/{pnr}/reschedule-options")
-async def reschedule_options(pnr: str) -> dict:
-    row = await _load(pnr)
+async def reschedule_options(pnr: str, customer: str | None = CustomerScope) -> dict:
+    row = await _load(pnr, customer)
 
     if row["status"] != "CONFIRMED":
         raise errors.not_reschedulable(f"A booking in state {row['status']} cannot be rescheduled")
@@ -201,8 +218,10 @@ async def reschedule_options(pnr: str) -> dict:
 
 
 @router.post("/{pnr}/reschedule")
-async def reschedule_booking(pnr: str, body: RescheduleRequest) -> dict:
-    row = await _load(pnr)
+async def reschedule_booking(
+    pnr: str, body: RescheduleRequest, customer: str | None = CustomerScope,
+) -> dict:
+    row = await _load(pnr, customer)
 
     if row["status"] != "CONFIRMED":
         raise errors.not_reschedulable(f"A booking in state {row['status']} cannot be rescheduled")

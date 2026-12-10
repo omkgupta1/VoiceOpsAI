@@ -27,7 +27,8 @@ from pipecat.transports.base_transport import BaseTransport
 from pipecat.workers.runner import WorkerRunner
 from voiceops_telemetry import metrics
 
-from app.core import persistence
+from app.core import caller as callers
+from app.core import focus, persistence
 from app.providers.registry import get_stt, get_tts
 from app.realtime.brain import PlaybackTracker, VoiceOpsBrain
 from app.realtime.services import ProviderSTT, ProviderTTS
@@ -40,14 +41,22 @@ async def run_call(
     audio_in_sample_rate: int | None = None,
     audio_out_sample_rate: int | None = None,
     call_id: str | None = None,
+    caller: callers.Caller = callers.SYSTEM,
+    focus_pnr: str | None = None,
+    greeting: str | None = None,
 ) -> str:
     """
     Run one call until the caller hangs up. Returns the call id.
 
     `call_id` is given when the call row already exists: a phone call is
-    created when we dial, before anyone answers.
+    created when we dial, before anyone answers (and its `greeting` was worked
+    out then). `focus_pnr` starts the call about one of the caller's bookings.
     """
-    call_id = call_id or await persistence.create_call(channel=channel)
+    call_id = call_id or await persistence.create_call(
+        channel=channel, customer_id=caller.customer, started_by=caller.user,
+    )
+    if greeting is None and focus_pnr:
+        greeting = await focus.start(call_id, caller.customer, focus_pnr, spoken=True)
     metrics.realtime_events_total.labels(channel, "connected").inc()
     logger.info(f"call {call_id}: {channel} connected")
 
@@ -62,7 +71,7 @@ async def run_call(
         context,
         user_params=LLMUserAggregatorParams(vad_analyzer=SileroVADAnalyzer()),
     )
-    brain = VoiceOpsBrain(call_id, channel=channel)
+    brain = VoiceOpsBrain(call_id, channel=channel, caller=caller, greeting=greeting)
     tracker = PlaybackTracker(brain)
 
     pipeline = Pipeline([

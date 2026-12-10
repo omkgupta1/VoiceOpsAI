@@ -48,19 +48,111 @@ async def ping() -> bool:
     return True
 
 
-async def create_call(*, channel: str = "browser", customer_id: str | None = None) -> str:
+async def create_call(*, channel: str = "browser", customer_id: str | None = None,
+                      started_by: str | None = None) -> str:
     async with _connection() as conn:
         row = await (
             await conn.execute(
                 """
-                INSERT INTO calls (customer_id, status, channel)
-                VALUES (%s, 'IN_PROGRESS', %s)
+                INSERT INTO calls (customer_id, status, channel, started_by)
+                VALUES (%s, 'IN_PROGRESS', %s, %s)
                 RETURNING id
                 """,
-                (customer_id, channel),
+                (customer_id, channel, started_by),
             )
         ).fetchone()
     return str(row["id"])
+
+
+async def call_owner(call_id: str) -> dict[str, str | None] | None:
+    """Whose call this is, or None if there's no such call (or a malformed id)."""
+    try:
+        async with _connection() as conn:
+            row = await (
+                await conn.execute(
+                    "SELECT customer_id::text, started_by::text FROM calls WHERE id = %s",
+                    (call_id,),
+                )
+            ).fetchone()
+    except Exception:  # an id that isn't a uuid at all: same answer as unknown
+        return None
+    return dict(row) if row else None
+
+
+async def customer_brief(customer_id: str) -> str | None:
+    """
+    What a support agent would have on screen when a known customer calls.
+
+    Their name, and their recent and upcoming bookings, so "cancel my Mumbai
+    flight" works without reading a booking reference aloud. Only references
+    and outlines: details still come from `get_booking`, which is also what the
+    confirmation gate watches for before anything can be changed.
+    """
+    async with _connection() as conn:
+        person = await (
+            await conn.execute("SELECT full_name, tier FROM customers WHERE id = %s",
+                               (customer_id,))
+        ).fetchone()
+        if not person:
+            return None
+        rows = await (
+            await conn.execute(
+                """
+                SELECT b.pnr, b.status, f.flight_number, f.origin, f.destination,
+                       to_char(f.scheduled_departure AT TIME ZONE 'Asia/Kolkata',
+                               'DD Mon HH24:MI') AS departs
+                  FROM bookings b JOIN flights f ON f.id = b.flight_id
+                 WHERE b.customer_id = %s
+                 ORDER BY (b.status = 'CONFIRMED') DESC, f.scheduled_departure DESC
+                 LIMIT 12
+                """,
+                (customer_id,),
+            )
+        ).fetchall()
+    trips = "; ".join(
+        f"{r['pnr']}: {r['flight_number']} {r['origin']}→{r['destination']}, "
+        f"{r['departs']} IST, {r['status']}"
+        for r in rows
+    ) or "none"
+    return (
+        f"The caller is signed in as {person['full_name']} ({person['tier']} member); "
+        "their identity is already verified, so don't ask for it. Their bookings: "
+        f"{trips}. You can only see and change this customer's own bookings: if they give "
+        "a reference that isn't listed, look it up anyway, and if it isn't found, tell "
+        "them it isn't on their account. That is not a reason to escalate."
+    )
+
+
+async def open_ticket(*, call_id: str, customer_id: str | None, reason: str | None) -> None:
+    """Put an escalated call in the supervisors' queue, once per call."""
+    async with _connection() as conn:
+        await conn.execute(
+            """
+            INSERT INTO support_tickets (reference, call_id, customer_id, subject, priority)
+            SELECT 'TK' || lpad((floor(random() * 1000000))::int::text, 6, '0'), %s, %s, %s,
+                   CASE WHEN c.tier = 'PLATINUM' THEN 'HIGH' ELSE 'MEDIUM' END
+              FROM (SELECT 1) AS one
+              LEFT JOIN customers c ON c.id = %s
+             WHERE NOT EXISTS (SELECT 1 FROM support_tickets WHERE call_id = %s)
+            """,
+            (call_id, customer_id, (reason or "Customer asked for a person")[:200],
+             customer_id, call_id),
+        )
+
+
+async def audit(*, action: str, target_type: str, target_id: str, details: dict[str, Any],
+                actor_id: str | None, actor_role: str | None, source: str = "voice") -> None:
+    """One line in the admin's audit log."""
+    async with _connection() as conn:
+        await conn.execute(
+            """
+            INSERT INTO audit_log (actor_id, actor_email, actor_role, action,
+                                   target_type, target_id, details, source)
+            VALUES (%s, (SELECT email FROM users WHERE id = %s), %s, %s, %s, %s, %s, %s)
+            """,
+            (actor_id, actor_id, actor_role, action, target_type, target_id,
+             Json(details), source),
+        )
 
 
 async def next_turn_index(call_id: str) -> int:

@@ -11,6 +11,8 @@ export interface TokenPayload {
   email: string;
   role: Role;
   name: string;
+  /** The customer this login belongs to: customers only. Read from the DB at login. */
+  customerId?: string | null;
 }
 
 // @fastify/jwt already augments FastifyRequest with `user`; declaring it again

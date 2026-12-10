@@ -153,7 +153,7 @@ This is the heart of the project. It is written from raw Redis commands on purpo
 | `realtime/routes.py` | WebRTC signalling: the browser's offer in, our answer out. The audio then flows peer to peer. |
 | `realtime/phone.py` | Phone calls: rings an allow-listed number through Twilio, then runs the same pipeline on Twilio's audio stream (8kHz). The stream is served by a separate tiny app on its own port (8004), the only thing the tunnel exposes. |
 | `realtime/twilio.py` | The three Twilio REST calls we need (place, check, hang up) and request-signature checking. Plain httpx, no SDK. |
-| `orchestrator/session.py` | Load a call's state, run a turn, save it. Shared by text, hold-to-talk and real-time, so the gate's state can't drift between them. |
+| `orchestrator/session.py` | Load a call's state, run a turn, save it. Shared by text, audio turns and real-time, so the gate's state can't drift between them. |
 
 **Flows — narrowing what the AI can do**
 
@@ -242,22 +242,27 @@ Protocol, to run a tool.
 | `src/auth/rbac.test.ts` | 52 tests: every role against every permission. |
 | `src/app.integration.test.ts` | 15 tests driving real HTTP requests through the whole app. |
 
-### `services/web/` — the dashboard
+### `services/web/` — the landing page and three portals
 
 | File | What it does |
 |---|---|
-| `app/page.tsx` | Sends you to the login page or the calls page. |
-| `app/layout.tsx` | The HTML shell. |
-| `app/globals.css` | The whole design system — colours, the drifting background, every animation. |
-| `app/login/page.tsx` | Sign in. Has one-click buttons for the seeded accounts. |
-| `app/(dash)/layout.tsx` | The top bar. Hides nav tabs your role cannot use. |
-| `app/(dash)/calls/page.tsx` | Call totals, latency by stage, intents, and the recent-calls table. |
-| `app/(dash)/calls/[id]/page.tsx` | One call: full transcript, the tools it ran, and jobs it created. |
-| `app/(dash)/queue/page.tsx` | Live queue. Refreshes every 3 seconds. Shows the retry backoff growing. |
-| `app/(dash)/failures/page.tsx` | What is failing, split into "worth retrying" and "never worth retrying". |
-| `app/(dash)/console/page.tsx` | Hold-to-talk. The live voice agent, with a microphone level meter. |
-| `lib/api.ts` | Every call to the Platform API, in one file. |
-| `lib/ui.tsx` | Shared pieces — status pills, cards, bars, the count-up animation. |
+| `app/page.tsx` | The public landing page (animated flight arc, features, the three portals). |
+| `app/layout.tsx` | The HTML shell: fonts, and the script that applies the theme before first paint. |
+| `app/globals.css` | The design system: pink/coral tokens for light and dark, every animation. |
+| `app/login/page.tsx` | Sign in, with one-click demo travellers and staff. Sends each role to its portal. |
+| `app/my/*` | Traveller portal: home, trips, refunds, talk to us, past conversations, profile. |
+| `app/desk/*` | Supervisor portal: escalation queue, tickets, customers, call log, console, profile. |
+| `app/admin/*` | Admin portal: overview, refunds, escalations, customers (with cancel), calls, audit log, traces, job queue, failures, users. |
+| `components/shell.tsx` | The frame: role gate, per-portal sidebar, top bar, user menu. |
+| `components/ui.tsx` | Buttons, cards, badges, tabs, forms, modal, drawer, count-up, theme toggle. |
+| `components/flight.tsx` | Boarding pass, animated route line, countdown, refund tracker. |
+| `components/support.tsx` | The support panel (voice call, call my phone, chat) and the transcript. |
+| `components/staff.tsx` | Screens supervisors and admins share: queue, ticket, customers, calls. |
+| `components/admin.tsx` | Admin screens and the small charts. |
+| `components/profile.tsx` | Profile and settings for every role. |
+| `components/providers.tsx` | Theme and toasts. |
+| `lib/api.ts` | Every call to the Platform API, in one file, with the response types. |
+| `lib/realtime.ts` | The WebRTC call to the agent. |
 
 ### `scripts/` — one-off tools
 
@@ -312,10 +317,10 @@ Six flows. Follow the arrows.
 
 ```
   You (browser)
-      │  hold the button, speak
+      │  an audio turn (typed Chat turns skip step 1)
       ▼
-  Console page  ─────────────────────── services/web/app/(dash)/console/page.tsx
-      │  records audio, POSTs it
+  Support panel  ────────────────────── services/web/components/support.tsx
+      │  POSTs it
       ▼
   Platform API  :3000 ───────────────── src/routes/voice.ts
       │  1. is your token valid?          src/auth/plugin.ts
@@ -547,7 +552,7 @@ are two separate mysteries. With it, they're one clickable line.
 ### Flow 7 — A real-time call (no button)
 
 ```
-  Dashboard: "Start call"
+  Support panel: the call orb
       │  WebRTC offer ──► Platform API (checks login, remembers who owns the call)
       │                     └──► AI service /v1/realtime/offer ──► answer
       ▼

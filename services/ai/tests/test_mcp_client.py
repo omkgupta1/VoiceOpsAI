@@ -14,6 +14,7 @@ from typing import Any
 import httpx2
 import pytest
 from app.config import settings
+from app.core import caller as callers
 from app.tools import mcp as adapter
 from app.tools.base import ToolRegistry
 from mcp.client.streamable_http import streamable_http_client
@@ -59,7 +60,9 @@ def build_server() -> MCPServer:
 
     async def cancel_booking(pnr: str, ctx: Context) -> CallToolResult:
         meta = ctx.request_context.meta
-        return _ok({"pnr": pnr, "token": meta.get(adapter.CONFIRMATION_META_KEY) if meta else None})
+        return _ok({"pnr": pnr,
+                    "token": meta.get(adapter.CONFIRMATION_META_KEY) if meta else None,
+                    "customer": meta.get(adapter.CUSTOMER_META_KEY) if meta else None})
 
     async def check_flight_status(flight_number: str) -> CallToolResult:
         return _ok({"flight_number": flight_number})
@@ -170,6 +173,18 @@ async def test_the_confirmation_token_travels_in_meta(tools) -> None:
 async def test_no_token_means_no_meta(tools) -> None:
     result = await tools.run("cancel_booking", {"pnr": "K4TQ2B"})
     assert result.data["token"] is None
+
+
+async def test_a_customers_conversation_carries_their_scope(tools) -> None:
+    callers.use(callers.Caller(user="u", role="USER", customer="c-1"))
+    result = await tools.run("cancel_booking", {"pnr": "K4TQ2B"}, confirmation="t")
+    assert result.data["customer"] == "c-1"
+
+
+async def test_a_staff_conversation_carries_no_scope(tools) -> None:
+    callers.use(callers.Caller(user="u", role="ADMIN"))
+    result = await tools.run("cancel_booking", {"pnr": "K4TQ2B"})
+    assert result.data["customer"] is None
 
 
 async def test_a_result_in_another_shape_is_not_mistaken_for_success(server) -> None:

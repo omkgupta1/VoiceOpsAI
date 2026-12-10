@@ -12,6 +12,7 @@ from xml.etree import ElementTree
 
 import pytest
 from app.config import settings
+from app.core.caller import Caller
 from app.realtime import phone, twilio
 from fastapi import HTTPException
 from fastapi.testclient import TestClient
@@ -63,7 +64,7 @@ def world(monkeypatch) -> Twilio:
     async def hang_up(sid):
         w.hung_up.append(sid)
 
-    async def create(*, channel):
+    async def create(*, channel, customer_id=None, started_by=None):
         return f"call-{len(w.ended) + len(w.placed) + 1}"
 
     async def end_call(*, call_id, status):
@@ -88,14 +89,14 @@ def world(monkeypatch) -> Twilio:
 
 async def _refused(to: str) -> str:
     with pytest.raises(HTTPException) as caught:
-        await phone.dial(phone.Dial(to=to), x_voiceops_user="u1")
+        await phone.dial(phone.Dial(to=to), caller=Caller(user="u1"))
     return caught.value.detail["code"]
 
 
 # ---------- Who may be rung ----------
 
 async def test_rings_an_allowed_number_and_streams_back_to_the_tunnel(world) -> None:
-    placed = await phone.dial(phone.Dial(to="+91 98765-43210"), x_voiceops_user="u1")
+    placed = await phone.dial(phone.Dial(to="+91 98765-43210"), caller=Caller(user="u1"))
 
     assert placed["state"] == "dialling"
     assert placed["to"] == "+91•••••3210"
@@ -120,7 +121,7 @@ async def test_refuses_something_that_is_not_a_phone_number(world) -> None:
 
 async def test_refuses_when_too_many_calls_are_running(world, monkeypatch) -> None:
     monkeypatch.setattr(settings, "phone_max_concurrent", 1)
-    await phone.dial(phone.Dial(to=ME), x_voiceops_user="u1")
+    await phone.dial(phone.Dial(to=ME), caller=Caller(user="u1"))
     assert await _refused(ME) == "PHONE_BUSY"
 
 
@@ -148,7 +149,7 @@ async def test_refuses_to_dial_without_a_tunnel(world, monkeypatch) -> None:
 # ---------- While it rings ----------
 
 async def _ringing(world) -> phone.PhoneCall:
-    placed = await phone.dial(phone.Dial(to=ME), x_voiceops_user="u1")
+    placed = await phone.dial(phone.Dial(to=ME), caller=Caller(user="u1"))
     return phone._calls[placed["call_id"]]
 
 

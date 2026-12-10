@@ -37,9 +37,15 @@ _transport: httpx.AsyncBaseTransport | None = None
 
 
 async def _call(
-    method: str, path: str, *, shape: str, json_body: dict | None = None
+    method: str, path: str, *, shape: str, json_body: dict | None = None,
+    customer: str | None = None,
 ) -> ToolResult:
-    """One HTTP call to the flight service, mapped onto a ToolResult."""
+    """
+    One HTTP call to the flight service, mapped onto a ToolResult.
+
+    `customer` scopes booking calls to one customer's bookings: the flight
+    service answers "not found" for anyone else's.
+    """
     url = f"{settings.flight_api_base_url.rstrip('/')}{path}"
     started = time.perf_counter()
 
@@ -47,7 +53,10 @@ async def _call(
         async with httpx.AsyncClient(
             timeout=settings.flight_api_timeout_sec, transport=_transport
         ) as client:
-            response = await client.request(method, url, json=json_body)
+            response = await client.request(
+                method, url, json=json_body,
+                headers={"X-VoiceOps-Customer": customer} if customer else None,
+            )
     except httpx.TimeoutException:
         return ToolResult.failure(
             "UPSTREAM_TIMEOUT",
@@ -130,23 +139,27 @@ async def check_flight_status(flight_number: str) -> ToolResult:
     return await _call("GET", f"/v1/flights/{number}/status", shape="status")
 
 
-async def get_booking(pnr: str) -> ToolResult:
-    return await _call("GET", f"/v1/bookings/{_normalise_identifier(pnr)}", shape="booking")
+async def get_booking(pnr: str, customer: str | None = None) -> ToolResult:
+    return await _call("GET", f"/v1/bookings/{_normalise_identifier(pnr)}", shape="booking",
+                       customer=customer)
 
 
-async def cancel_booking(pnr: str) -> ToolResult:
+async def cancel_booking(pnr: str, customer: str | None = None) -> ToolResult:
     return await _call(
-        "POST", f"/v1/bookings/{_normalise_identifier(pnr)}/cancel", shape="cancel"
+        "POST", f"/v1/bookings/{_normalise_identifier(pnr)}/cancel", shape="cancel",
+        customer=customer,
     )
 
 
-async def get_reschedule_options(pnr: str) -> ToolResult:
+async def get_reschedule_options(pnr: str, customer: str | None = None) -> ToolResult:
     return await _call(
-        "GET", f"/v1/bookings/{_normalise_identifier(pnr)}/reschedule-options", shape="options"
+        "GET", f"/v1/bookings/{_normalise_identifier(pnr)}/reschedule-options", shape="options",
+        customer=customer,
     )
 
 
-async def reschedule_booking(pnr: str, flight_number: str) -> ToolResult:
+async def reschedule_booking(pnr: str, flight_number: str,
+                             customer: str | None = None) -> ToolResult:
     """
     Move a booking to another flight, identified the way the conversation does.
 
@@ -163,7 +176,8 @@ async def reschedule_booking(pnr: str, flight_number: str) -> ToolResult:
     wanted = _normalise_identifier(flight_number)
 
     options = await _call(
-        "GET", f"/v1/bookings/{booking}/reschedule-options", shape="options"
+        "GET", f"/v1/bookings/{booking}/reschedule-options", shape="options",
+        customer=customer,
     )
     if not options.ok:
         return options
@@ -188,13 +202,14 @@ async def reschedule_booking(pnr: str, flight_number: str) -> ToolResult:
 
     return await _call(
         "POST", f"/v1/bookings/{booking}/reschedule", shape="reschedule",
-        json_body={"flight_id": match["flight_id"]},
+        json_body={"flight_id": match["flight_id"]}, customer=customer,
     )
 
 
-async def check_refund_status(pnr: str) -> ToolResult:
+async def check_refund_status(pnr: str, customer: str | None = None) -> ToolResult:
     return await _call(
-        "GET", f"/v1/bookings/{_normalise_identifier(pnr)}/refunds", shape="refunds"
+        "GET", f"/v1/bookings/{_normalise_identifier(pnr)}/refunds", shape="refunds",
+        customer=customer,
     )
 
 

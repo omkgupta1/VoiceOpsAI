@@ -28,6 +28,7 @@ export interface TurnSummary {
 
 export type CallEvent =
   | { kind: 'call'; callId: string }
+  | { kind: 'greeting'; text: string }
   | { kind: 'heard'; text: string }
   | { kind: 'turn'; turn: TurnSummary }
   | { kind: 'readback_unheard'; bookings: string[] }
@@ -40,7 +41,11 @@ export class RealtimeCall {
   private mic: MediaStream | null = null;
   private speaker: HTMLAudioElement | null = null;
 
-  constructor(private readonly onEvent: (event: CallEvent) => void) {}
+  constructor(
+    private readonly onEvent: (event: CallEvent) => void,
+    /** Start the call about this booking: the agent opens by asking about it. */
+    private readonly focusPnr: string | null = null,
+  ) {}
 
   async start(): Promise<void> {
     this.mic = await navigator.mediaDevices.getUserMedia({
@@ -83,7 +88,8 @@ export class RealtimeCall {
     // gathered in milliseconds; sending them all in the offer saves the
     // trickle round trips.
     await waitForIceGathering(pc);
-    const answer = await api.realtimeOffer(pc.localDescription!.sdp, pc.localDescription!.type);
+    const answer = await api.realtimeOffer(
+      pc.localDescription!.sdp, pc.localDescription!.type, this.focusPnr);
     await pc.setRemoteDescription({ sdp: answer.sdp, type: answer.type as RTCSdpType });
   }
 
@@ -126,6 +132,7 @@ export class RealtimeCall {
         break;
       case 'server-message':
         if (data.type === 'call') this.onEvent({ kind: 'call', callId: String(data.call_id) });
+        if (data.type === 'greeting') this.onEvent({ kind: 'greeting', text: String(data.text) });
         if (data.type === 'turn') this.onEvent({ kind: 'turn', turn: data as unknown as TurnSummary });
         if (data.type === 'readback_unheard') {
           this.onEvent({ kind: 'readback_unheard', bookings: (data.bookings as string[]) ?? [] });

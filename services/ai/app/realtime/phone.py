@@ -32,18 +32,19 @@ from xml.sax.saxutils import quoteattr
 
 import httpx
 import uvicorn
-from fastapi import APIRouter, FastAPI, Header, HTTPException, WebSocket
+from fastapi import APIRouter, Depends, FastAPI, HTTPException, WebSocket
 from loguru import logger
 from pipecat.serializers.twilio import TwilioFrameSerializer
 from pipecat.transports.websocket.fastapi import (
     FastAPIWebsocketParams,
     FastAPIWebsocketTransport,
 )
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 from voiceops_telemetry import metrics
 
 from app.config import settings
-from app.core import persistence
+from app.core import caller as callers
+from app.core import focus, persistence
 from app.realtime import twilio
 from app.realtime.pipeline import run_call
 
@@ -88,12 +89,15 @@ class PhoneCall:
     user: str
     number: str
     token: str
+    caller: callers.Caller = callers.SYSTEM
     sid: str | None = None
     # dialling -> ringing -> in_call -> ended, or dialling/ringing -> ended.
     state: str = "dialling"
     outcome: str | None = None
     answered: bool = False
     started: float = field(default_factory=time.monotonic)
+    # What the agent says first, when the call is about a booking.
+    greeting: str | None = None
 
     @property
     def active(self) -> bool:
@@ -191,6 +195,8 @@ router = APIRouter(prefix="/v1/phone", tags=["phone"])
 
 class Dial(BaseModel):
     to: str
+    # Start the call about one of the caller's bookings (app/core/focus.py).
+    focus_pnr: str | None = Field(None, max_length=12)
 
 
 async def public_url() -> str:
@@ -234,7 +240,7 @@ async def status() -> dict[str, Any]:
 
 
 @router.post("/calls")
-async def dial(body: Dial, x_voiceops_user: str = Header("unknown")) -> dict[str, Any]:
+async def dial(body: Dial, caller: callers.Caller = Depends(callers.from_headers)) -> dict[str, Any]:
     if not twilio.configured():
         raise _error(503, "PHONE_DISABLED", "Twilio is not configured")
     number = _normalise(body.to)
@@ -247,9 +253,12 @@ async def dial(body: Dial, x_voiceops_user: str = Header("unknown")) -> dict[str
         raise _error(429, "PHONE_BUSY", "Too many phone calls in progress", True)
 
     stream_url = (await public_url()).replace("https://", "wss://", 1) + STREAM_PATH
-    call_id = await persistence.create_call(channel=CHANNEL)
-    call = PhoneCall(call_id=call_id, user=x_voiceops_user, number=number,
-                     token=secrets.token_urlsafe(24))
+    call_id = await persistence.create_call(channel=CHANNEL, customer_id=caller.customer,
+                                            started_by=caller.user)
+    call = PhoneCall(call_id=call_id, user=caller.user or "unknown", number=number,
+                     token=secrets.token_urlsafe(24), caller=caller,
+                     greeting=await focus.start(call_id, caller.customer, body.focus_pnr,
+                                                spoken=True))
     _calls[call_id] = call
     try:
         call.sid = await twilio.create_call(
@@ -276,7 +285,7 @@ async def dial(body: Dial, x_voiceops_user: str = Header("unknown")) -> dict[str
                      True) from error
 
     metrics.realtime_events_total.labels(CHANNEL, "dialled").inc()
-    logger.info(f"call {call_id}: ringing {masked(number)} for {x_voiceops_user}")
+    logger.info(f"call {call_id}: ringing {masked(number)} for {call.user}")
     _spawn(_watch_ringing(call))
     return call.view()
 
@@ -382,7 +391,8 @@ async def stream(websocket: WebSocket) -> None:
         ),
     )
     try:
-        await run_call(transport, channel=CHANNEL, call_id=call.call_id,
+        await run_call(transport, channel=CHANNEL, call_id=call.call_id, caller=call.caller,
+                       greeting=call.greeting,
                        audio_in_sample_rate=PHONE_RATE, audio_out_sample_rate=PHONE_RATE)
     finally:
         limit.cancel()

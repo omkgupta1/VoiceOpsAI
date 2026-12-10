@@ -20,10 +20,14 @@ make doctor    # verify the whole toolchain
 ```
 
 Run the services with `make ai`, `make worker`, `make api` and `make web`, then
-open the dashboard's **Console** at http://localhost:3001/console: **Live call** to
-talk hands-free (interrupt the agent any time), **Call my phone** to have the
-agent ring your phone (needs Twilio keys and `PHONE_ALLOWED_NUMBERS` in `.env`,
-plus `make tunnel`), or **Hold to talk**.
+open http://localhost:3001 and sign in with one click as a demo traveller,
+supervisor or admin (password `voiceops123`; `make demo` creates them). Each role
+gets its own portal: **My Trips** for travellers, **Support Desk** for
+supervisors, **Control Tower** for admins ([docs/dashboard.md](docs/dashboard.md)).
+Under **Talk to us** / **Support console**: **Voice call** to talk hands-free
+(interrupt the agent any time), **Call my phone** to have the agent ring you
+(needs Twilio keys and `PHONE_ALLOWED_NUMBERS` in `.env`, plus `make tunnel`),
+or **Chat**.
 
 Then open [the flight API docs](http://localhost:8002/docs),
 [pgweb](http://localhost:8081) and [RedisInsight](http://localhost:5540).
@@ -60,7 +64,7 @@ Everything runs locally first, then on a local `kind` cluster, then on AWS.
 | `services/worker/` | Python — queue consumer, scheduler, retry engine |
 | `services/mcp-tools/` | The agent's 9 tools as an MCP server — bearer secret, Host/Origin checks, gate-signed tokens for cancel/reschedule |
 | `services/flight-mock/` | Fake airline backend with an injectable chaos engine |
-| `services/web/` | Next.js servicing dashboard |
+| `services/web/` | Next.js: landing page and the three role portals |
 | `db/migrations/` | Raw SQL — the single source of truth for the schema |
 | `docs/` | Architecture, queue protocol, runbook, decision records |
 | `infra/` | Docker, Kubernetes, Terraform, Lambda |

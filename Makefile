@@ -23,7 +23,7 @@ WEB_DIR := services/web
 # node is installed via fnm, which is a shell function; call its binary directly.
 NODE_ENV_SETUP := export PATH="$$HOME/.local/share/fnm/aliases/default/bin:$$PATH"
 
-.PHONY: tunnel help doctor setup models up down restart ps logs psql redis clean nuke \
+.PHONY: demo tunnel help doctor setup models up down restart ps logs psql redis clean nuke \
         vendor traces grafana metrics test-trace \
         test test-unit test-integration test-load test-realtime lint lint-fix \
         migrate migrate-status seed reference db-reset chaos chaos-status chaos-off \
@@ -76,6 +76,9 @@ ps: ## Show container status
 logs: ## Tail logs from all services
 	@$(COMPOSE) logs -f --tail=100
 
+demo: ## Demo logins for all three portals: 12 customers with trips, refunds, escalations
+	@uv run scripts/demo_accounts.py
+
 migrate: ## Apply pending database migrations
 	@uv run scripts/migrate.py
 
@@ -85,8 +88,9 @@ migrate-status: ## Show which migrations are applied vs pending
 reference: ## Load real airports, airlines and routes from OpenFlights (cached)
 	@uv run scripts/load_reference.py $(if $(REFRESH),--refresh,)
 
-seed: ## Load sample calls, bookings and jobs (needs `make reference` first)
+seed: ## Load sample calls, bookings and jobs, plus the demo logins (needs `make reference` first)
 	@uv run scripts/seed.py
+	@uv run scripts/demo_accounts.py
 
 db-reset: ## Drop everything and rebuild: migrate + seed from scratch
 	@echo "  Dropping schema public..."

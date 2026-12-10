@@ -106,6 +106,7 @@ class ScriptedLLM:
 
     def __init__(self, *turns: list[ToolCall] | str) -> None:
         self.turns = list(turns)
+        self.seen: list[list[Message]] = []
         self.calls_seen = 0
         self.tools_offered: list[list[str]] = []
 
@@ -113,6 +114,7 @@ class ScriptedLLM:
         self, messages: list[Message], tools: list[ToolSpec] | None = None
     ) -> LLMResponse:
         self.calls_seen += 1
+        self.seen.append(list(messages))
         # Recorded so a test can assert on what the flow actually offered,
         # rather than inferring it from what the model then did.
         self.tools_offered.append([t.name for t in tools] if tools else [])

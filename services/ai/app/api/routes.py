@@ -5,11 +5,12 @@ from __future__ import annotations
 import base64
 
 import voiceops_telemetry as telemetry
-from fastapi import APIRouter, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, HTTPException, UploadFile
 from pydantic import BaseModel, Field
 from voiceops_telemetry import metrics
 
-from app.core import persistence
+from app.core import caller as callers
+from app.core import focus, persistence
 from app.orchestrator.session import persist as _persist
 from app.orchestrator.session import stamp_models as _stamp_models
 from app.orchestrator.session import to_messages as _to_messages
@@ -26,6 +27,9 @@ class TurnRequest(BaseModel):
     # Omit on the first turn; the response carries the id to use for the rest.
     call_id: str | None = None
     channel: str = "browser"
+    # Set when the customer started from a trip's "Talk to the agent": a new
+    # call opens about that booking (see app/core/focus.py). Ignored after.
+    focus_pnr: str | None = Field(None, max_length=12)
 
 
 class TurnResponse(BaseModel):
@@ -51,10 +55,17 @@ _NOTHING_HEARD = "Sorry, I didn't catch that. Could you say it again?"
 
 
 @router.post("/turn", response_model=TurnResponse)
-async def turn(request: TurnRequest) -> TurnResponse:
-    call_id = request.call_id or await persistence.create_call(channel=request.channel)
+async def turn(
+    request: TurnRequest, caller: callers.Caller = Depends(callers.from_headers),
+) -> TurnResponse:
+    callers.use(caller)
+    call_id, is_new = await callers.open_call(caller, request.call_id, request.channel)
+    # A call started from a booking already has a turn: the agent's question.
+    focused = is_new and bool(await focus.start(call_id, caller.customer, request.focus_pnr))
+    brief = await focus.brief_for(caller.customer, call_id)
 
-    history = _to_messages(await persistence.load_history(call_id)) if request.call_id else []
+    history = (_to_messages(await persistence.load_history(call_id))
+               if request.call_id or focused else [])
     informed = await persistence.get_informed_bookings(call_id) if request.call_id else set()
     flow_id, flow_state = (
         await persistence.get_flow_position(call_id) if request.call_id else (None, None)
@@ -63,7 +74,7 @@ async def turn(request: TurnRequest) -> TurnResponse:
     try:
         result = await run_turn(
             request.message, llm=get_llm(), history=history, informed_bookings=informed,
-            flow_id=flow_id, flow_state=flow_state, call_id=call_id,
+            flow_id=flow_id, flow_state=flow_state, call_id=call_id, brief=brief,
         )
     except ProviderError as exc:
         # Surfaced with its retryable flag intact so the caller — and later the
@@ -95,6 +106,34 @@ async def turn(request: TurnRequest) -> TurnResponse:
         flow={"id": result.flow_id, "state": result.flow_state},
         queued_jobs=result.queued_jobs,
     )
+
+
+@router.get("/focus/{pnr}")
+async def focus_preview(
+    pnr: str, caller: callers.Caller = Depends(callers.from_headers),
+) -> dict:
+    """
+    What the agent will open with if a chat starts from this booking, so the
+    customer sees the question before typing. Creates nothing.
+    """
+    trip = await focus.lookup(caller.customer, pnr) if caller.customer else None
+    if trip is None:
+        # Not theirs, or not a booking: the same answer either way.
+        raise HTTPException(404, {"code": "BOOKING_NOT_FOUND", "retryable": False,
+                                  "message": "No such booking on your account"})
+    first = await focus.first_name(caller.customer)
+    return {
+        "pnr": trip["pnr"],
+        "opener": focus.opener(trip, first_name=first),
+        "flight_number": trip["flight_number"],
+        "airline": trip["airline"],
+        "origin": trip["origin"],
+        "destination": trip["destination"],
+        "origin_city": trip["origin_city"],
+        "destination_city": trip["destination_city"],
+        "departs": trip["departs"],
+        "status": trip["status"],
+    }
 
 
 @router.post("/calls/{call_id}/end")
@@ -142,6 +181,7 @@ async def audio_turn(
     audio: UploadFile = File(..., description="Recorded speech (WebM/Opus, WAV, MP4…)"),
     call_id: str | None = Form(None),
     channel: str = Form("browser"),
+    caller: callers.Caller = Depends(callers.from_headers),
 ) -> AudioTurnResponse:
     """
     One spoken exchange: speech in, speech out.
@@ -152,7 +192,8 @@ async def audio_turn(
     lengths (tens of kilobytes) inlining it is not worth a second request.
     """
     raw = await audio.read()
-    resolved_call_id = call_id or await persistence.create_call(channel=channel)
+    callers.use(caller)
+    resolved_call_id, _ = await callers.open_call(caller, call_id, channel)
     providers = active()
 
     # ---- Speech to text ----
@@ -208,6 +249,7 @@ async def audio_turn(
         result = await run_turn(
             transcript.text, llm=get_llm(), history=history, informed_bookings=informed,
             flow_id=flow_id, flow_state=flow_state, call_id=resolved_call_id,
+            brief=await focus.brief_for(caller.customer, resolved_call_id),
         )
     except ProviderError as exc:
         raise HTTPException(

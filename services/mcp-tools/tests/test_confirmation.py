@@ -6,13 +6,14 @@ from app.confirmation import TEST_VECTOR, mint, verify
 
 # Literal, not read from TEST_VECTOR: a format change must fail here even if the
 # module's own vector was updated with it. The AI service asserts the same string.
-KNOWN_TOKEN = "v1.1800000000.5a2d6dbfa3e5f14c088320b2ee21e1546bc70307a15d326b4480f901b1077540"
+KNOWN_TOKEN = "v2.1800000000.76055e0d6f95c4c749c6b0c2ebffd6c077f981c439d6b59b12bb669e46fe5874"
 
 
 def test_known_answer_shared_with_the_ai_service() -> None:
     v = TEST_VECTOR
     assert v["token"] == KNOWN_TOKEN
-    assert mint(v["secret"], v["tool"], v["pnr"], expires=v["expires"]) == KNOWN_TOKEN
+    assert mint(v["secret"], v["tool"], v["pnr"], customer=v["customer"],
+                expires=v["expires"]) == KNOWN_TOKEN
 
 
 def test_a_fresh_token_verifies() -> None:

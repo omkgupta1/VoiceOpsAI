@@ -1,6 +1,7 @@
 /**
  * Queue visibility and operator actions.
  */
+import { audit } from '../lib/audit.js';
 import type { FastifyInstance } from 'fastify';
 import { z } from 'zod';
 import { query, queryOne } from '../lib/db.js';
@@ -90,6 +91,7 @@ export async function jobRoutes(app: FastifyInstance): Promise<void> {
         },
       });
     }
+    await audit(request, 'job.requeued', { type: 'job', id });
     return { job: requeued, message: 'Requeued with attempts reset' };
   });
 
@@ -108,6 +110,7 @@ export async function jobRoutes(app: FastifyInstance): Promise<void> {
       runAt: body.run_in_seconds ? Date.now() / 1000 + body.run_in_seconds : undefined,
       idempotencyKey: body.idempotency_key,
     });
+    if (created) await audit(request, 'job.enqueued', { type: 'job', id: job.id }, { type: body.job_type });
     return reply.code(created ? 201 : 200).send({ job, created });
   });
 }

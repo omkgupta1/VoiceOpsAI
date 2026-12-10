@@ -85,6 +85,7 @@ jobs:
           uv run scripts/migrate.py
           uv run scripts/load_reference.py
           uv run scripts/seed.py
+          uv run scripts/demo_accounts.py
 
       - name: Start the flight service and the MCP tool server
         # The eval reads the tool list from mcp-tools, exactly as the app does.

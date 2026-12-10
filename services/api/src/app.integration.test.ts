@@ -18,6 +18,12 @@ import { redis } from './lib/queue.js';
 let app: FastifyInstance;
 
 /** Signing in for real, rather than minting a token, tests the thing users do. */
+async function get(url: string, email: string) {
+  return app.inject({
+    method: 'GET', url, headers: { authorization: `Bearer ${await tokenFor(email)}` },
+  });
+}
+
 async function tokenFor(email: string): Promise<string> {
   const response = await app.inject({
     method: 'POST',
@@ -60,7 +66,8 @@ describe('authentication', () => {
     const body = response.json();
     expect(body.token).toBeTruthy();
     expect(body.user.role).toBe('SUPERVISOR');
-    expect(body.user.permissions).toContain('jobs:retry');
+    expect(body.user.permissions).toContain('tickets:work');
+    expect(body.user.permissions).not.toContain('jobs:retry');
   });
 
   it('refuses a wrong password without saying which half was wrong', async () => {
@@ -108,47 +115,88 @@ describe('authentication', () => {
 });
 
 describe('RBAC is enforced at the HTTP layer, not just in the table', () => {
-  it('lets a supervisor read the queue', async () => {
-    const response = await app.inject({
-      method: 'GET',
-      url: '/api/jobs',
-      headers: { authorization: `Bearer ${await tokenFor('supervisor@voiceops.ai')}` },
-    });
-
+  it('lets an admin read the queue', async () => {
+    const response = await get('/api/jobs', 'admin@voiceops.ai');
     expect(response.statusCode).toBe(200);
     expect(response.json().jobs).toBeInstanceOf(Array);
   });
 
-  it('refuses an agent the queue', async () => {
-    // The dashboard hides the tab; this asserts the API would refuse anyway.
+  it('refuses a supervisor the queue, refunds and the audit log', async () => {
+    // The dashboard hides these; this asserts the API would refuse anyway.
     // A UI-only restriction is a suggestion.
-    const response = await app.inject({
-      method: 'GET',
-      url: '/api/jobs',
-      headers: { authorization: `Bearer ${await tokenFor('agent1@voiceops.ai')}` },
-    });
-
-    expect(response.statusCode).toBe(403);
+    for (const url of ['/api/jobs', '/api/refunds', '/api/admin/audit']) {
+      expect((await get(url, 'supervisor@voiceops.ai')).statusCode, url).toBe(403);
+    }
   });
 
-  it('refuses an agent analytics', async () => {
-    const response = await app.inject({
-      method: 'GET',
-      url: '/api/analytics/calls',
-      headers: { authorization: `Bearer ${await tokenFor('agent1@voiceops.ai')}` },
-    });
-
-    expect(response.statusCode).toBe(403);
+  it('lets a supervisor work escalations and read calls', async () => {
+    expect((await get('/api/tickets', 'agent1@voiceops.ai')).statusCode).toBe(200);
+    expect((await get('/api/calls', 'agent1@voiceops.ai')).statusCode).toBe(200);
   });
 
-  it('lets an agent read calls', async () => {
-    const response = await app.inject({
-      method: 'GET',
-      url: '/api/calls',
-      headers: { authorization: `Bearer ${await tokenFor('agent1@voiceops.ai')}` },
-    });
+  it('refuses a customer every staff page', async () => {
+    for (const url of ['/api/calls', '/api/tickets', '/api/customers', '/api/refunds', '/api/jobs']) {
+      expect((await get(url, 'imran.khan@example.com')).statusCode, url).toBe(403);
+    }
+  });
+});
 
+describe('a customer sees only their own things', () => {
+  it('lists exactly their own trips', async () => {
+    const response = await get('/api/me/trips', 'imran.khan@example.com');
     expect(response.statusCode).toBe(200);
+    const trips = response.json().trips as { pnr: string }[];
+    const own = await pool.query(
+      `SELECT b.pnr FROM bookings b JOIN customers c ON c.id = b.customer_id
+        WHERE c.email = 'imran.khan@example.com'`,
+    );
+    expect(trips.map((t) => t.pnr).sort()).toEqual(own.rows.map((r) => r.pnr).sort());
+    expect(trips.length).toBeGreaterThan(0);
+  });
+
+  it("can't open someone else's call", async () => {
+    const theirs = await pool.query(
+      `SELECT c.id FROM calls c JOIN customers cu ON cu.id = c.customer_id
+        WHERE cu.email <> 'imran.khan@example.com' LIMIT 1`,
+    );
+    expect(theirs.rows.length).toBe(1);
+    const response = await get(`/api/me/calls/${theirs.rows[0].id}`, 'imran.khan@example.com');
+    expect(response.statusCode).toBe(404); // not 403: ids can't be probed
+  });
+
+  it("can't change fields that aren't theirs to change", async () => {
+    const response = await app.inject({
+      method: 'PATCH', url: '/api/me',
+      headers: { authorization: `Bearer ${await tokenFor('imran.khan@example.com')}` },
+      payload: { role: 'ADMIN' },
+    });
+    expect(response.statusCode).toBe(400);
+  });
+
+  it('carries the customer in the login, and staff carry none', async () => {
+    const login = async (email: string) => (await app.inject({
+      method: 'POST', url: '/api/auth/login', payload: { email, password: 'voiceops123' },
+    })).json().user;
+    expect((await login('imran.khan@example.com')).customerId).toMatch(/^[0-9a-f-]{36}$/);
+    expect((await login('admin@voiceops.ai')).customerId).toBeNull();
+  });
+});
+
+describe('refund decisions', () => {
+  it('can only be made once', async () => {
+    const pending = await pool.query(
+      `SELECT id FROM refunds WHERE status IN ('PENDING', 'PROCESSING') LIMIT 1`);
+    expect(pending.rows.length).toBe(1);
+    const decide = async () => app.inject({
+      method: 'POST', url: `/api/refunds/${pending.rows[0].id}/approve`,
+      headers: { authorization: `Bearer ${await tokenFor('admin@voiceops.ai')}` },
+      payload: { note: 'integration test' },
+    });
+    expect((await decide()).statusCode).toBe(200);
+    expect((await decide()).statusCode).toBe(409);
+    const logged = await pool.query(
+      `SELECT 1 FROM audit_log WHERE action = 'refund.approved' AND details->>'note' = 'integration test'`);
+    expect(logged.rows.length).toBeGreaterThan(0);
   });
 });
 
@@ -183,7 +231,7 @@ describe('the error envelope', () => {
     const response = await app.inject({
       method: 'GET',
       url: '/api/jobs/not-a-uuid',
-      headers: { authorization: `Bearer ${await tokenFor('supervisor@voiceops.ai')}` },
+      headers: { authorization: `Bearer ${await tokenFor('admin@voiceops.ai')}` },
     });
 
     expect(response.statusCode).toBe(400);

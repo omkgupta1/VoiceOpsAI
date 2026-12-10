@@ -26,15 +26,24 @@ settings.mcp_auth_token = "unit-test-bearer"
 settings.tools_confirmation_secret = SECRET
 
 
+class _Calls(list):
+    """(method, path) per request, plus the customer scope each one carried."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.customers: list[str | None] = []
+
+
 @pytest.fixture
 def flight_service(monkeypatch):
     """Answer flight-service requests from a {(method, path): (status, body)} table."""
-    calls: list[tuple[str, str]] = []
+    calls = _Calls()
 
     def install(routes: dict[tuple[str, str], tuple[int, dict]]):
         def handler(request: httpx.Request) -> httpx.Response:
             key = (request.method, request.url.path)
             calls.append(key)
+            calls.customers.append(request.headers.get("X-VoiceOps-Customer"))
             status, body = routes.get(key, (404, {"error": {"code": "NOT_FOUND",
                                                             "message": "no route",
                                                             "retryable": False}}))

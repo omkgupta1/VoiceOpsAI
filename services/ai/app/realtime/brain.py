@@ -54,7 +54,8 @@ from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.processors.frameworks.rtvi.frames import RTVIServerMessageFrame
 from voiceops_telemetry import metrics
 
-from app.core import persistence
+from app.core import caller as callers
+from app.core import focus, persistence
 from app.orchestrator.session import load_state, persist, stamp_models
 from app.orchestrator.turn import TurnResult, run_turn
 from app.providers.base import ProviderError
@@ -103,10 +104,17 @@ def changed_something(result: TurnResult) -> bool:
 
 
 class VoiceOpsBrain(FrameProcessor):
-    def __init__(self, call_id: str, *, channel: str, **kwargs) -> None:
+    def __init__(self, call_id: str, *, channel: str,
+                 caller: callers.Caller = callers.SYSTEM, greeting: str | None = None,
+                 **kwargs) -> None:
         super().__init__(**kwargs)
         self.call_id = call_id
+        # A call started from a booking opens by asking about it (app/core/focus.py).
+        self.greeting = greeting or GREETING
         self.channel = channel
+        # Whose call it is. Set again in every turn's task: turns run in tasks
+        # Pipecat started, which don't inherit the HTTP request's context.
+        self.caller = caller
         self._lock = asyncio.Lock()
         # How many of the context's user messages have been answered.
         self._answered = 0
@@ -136,7 +144,8 @@ class VoiceOpsBrain(FrameProcessor):
     async def greet(self) -> None:
         # The dashboard links the live call to its transcript page with this.
         await self._tell_client({"type": "call", "call_id": self.call_id})
-        await self.push_frame(TTSSpeakFrame(GREETING))
+        await self._tell_client({"type": "greeting", "text": self.greeting})
+        await self.push_frame(TTSSpeakFrame(self.greeting))
 
     async def _tell_client(self, data: dict) -> None:
         """A side-channel message to the caller's app (not spoken). Ignored on phones."""
@@ -177,12 +186,14 @@ class VoiceOpsBrain(FrameProcessor):
                 attributes={"call.id": self.call_id, "call.channel": self.channel,
                             "turn.user_text": message},
             ):
+                callers.use(self.caller)
                 state = await load_state(self.call_id)
+                brief = await focus.brief_for(self.caller.customer, self.call_id)
                 try:
                     result = await run_turn(
                         message, llm=get_llm(), history=state.history,
                         informed_bookings=state.informed, flow_id=state.flow_id,
-                        flow_state=state.flow_state, call_id=self.call_id,
+                        flow_state=state.flow_state, call_id=self.call_id, brief=brief,
                     )
                 except ProviderError as exc:
                     # Nothing ran (a failure after a tool ran comes back as a

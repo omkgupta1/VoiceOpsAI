@@ -26,6 +26,7 @@ import voiceops_telemetry as telemetry
 from voiceops_telemetry import metrics
 
 from app.config import settings
+from app.core import caller
 from app.core.queue import enqueue_retry
 from app.flows.loader import get_flow
 from app.orchestrator.prompt import SYSTEM_PROMPT
@@ -168,6 +169,7 @@ async def run_turn(
     flow_id: str | None = None,
     flow_state: str | None = None,
     call_id: str | None = None,
+    brief: str | None = None,
 ) -> TurnResult:
     started = time.perf_counter()
 
@@ -180,6 +182,9 @@ async def run_turn(
     # scoped, on the same eval suite. The narrowed tool list already tells the
     # model what it may do here, and it tells it far more cheaply than prose.
     messages: list[Message] = [Message(role="system", content=SYSTEM_PROMPT)]
+    if brief:
+        # Who the signed-in caller is and what they've booked (customers only).
+        messages.append(Message(role="system", content=brief))
     messages.extend(history or [])
     messages.append(Message(role="user", content=user_message))
     invocations: list[ToolInvocation] = []
@@ -320,6 +325,8 @@ async def run_turn(
                     settings.tools_confirmation_secret,
                     call.name,
                     str(call.arguments.get("pnr", "")),
+                    # Bound to the customer this conversation is scoped to.
+                    customer=caller.current().customer or "",
                 )
 
             with telemetry.span(

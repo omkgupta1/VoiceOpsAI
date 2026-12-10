@@ -42,12 +42,14 @@ from mcp.shared.exceptions import MCPError
 from mcp_types import INVALID_PARAMS, REQUEST_TIMEOUT, CallToolResult, TextContent
 
 from app.config import settings
+from app.core import caller
 from app.tools.base import Tool, ToolRegistry, ToolResult, registry
 
 log = logging.getLogger(__name__)
 
 # Where a mutating call carries the gate's approval. Must match mcp-tools.
 CONFIRMATION_META_KEY = "voiceops/confirmation"
+CUSTOMER_META_KEY = "voiceops/customer"
 
 # The only tools allowed to skip the confirmation gate.
 READ_ONLY = frozenset({
@@ -174,10 +176,15 @@ async def call_tool(
     def elapsed() -> int:
         return int((time.perf_counter() - started) * 1000)
 
-    meta = {CONFIRMATION_META_KEY: confirmation} if confirmation else None
+    meta: dict[str, str] = {}
+    if confirmation:
+        meta[CONFIRMATION_META_KEY] = confirmation
+    if customer := caller.current().customer:
+        # The tool server and flight service only find this customer's bookings.
+        meta[CUSTOMER_META_KEY] = customer
     try:
         async with _client() as client:
-            result = await client.call_tool(name, arguments, meta=meta)
+            result = await client.call_tool(name, arguments, meta=meta or None)
     except Exception as exc:  # never BaseException: cancellation must propagate
         return _failure_from(exc, elapsed())
 

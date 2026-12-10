@@ -20,6 +20,9 @@ import { authRoutes } from './routes/auth.js';
 import { callRoutes } from './routes/calls.js';
 import { jobRoutes } from './routes/jobs.js';
 import { voiceRoutes } from './routes/voice.js';
+import { adminRoutes } from './routes/admin.js';
+import { meRoutes } from './routes/me.js';
+import { ticketRoutes } from './routes/tickets.js';
 
 export async function buildApp(): Promise<FastifyInstance> {
   const app = Fastify({
@@ -136,6 +139,9 @@ export async function buildApp(): Promise<FastifyInstance> {
   await app.register(jobRoutes);
   await app.register(analyticsRoutes);
   await app.register(voiceRoutes);
+  await app.register(meRoutes);
+  await app.register(ticketRoutes);
+  await app.register(adminRoutes);
 
   await app.ready();
   return app;

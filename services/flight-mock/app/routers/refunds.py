@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Header
 
 from app import errors
 from app.db import fetch_all, fetch_one
@@ -39,8 +39,17 @@ async def refund_by_reference(reference: str) -> dict:
 
 
 @router.get("/bookings/{pnr}/refunds")
-async def refunds_for_booking(pnr: str) -> dict:
-    booking = await fetch_one("SELECT id FROM bookings WHERE upper(pnr) = upper(%s)", (pnr,))
+async def refunds_for_booking(
+    pnr: str, customer: str | None = Header(None, alias="X-VoiceOps-Customer"),
+) -> dict:
+    # Same rule as bookings: someone else's booking is "not found".
+    booking = await fetch_one(
+        """
+        SELECT id FROM bookings
+        WHERE upper(pnr) = upper(%s) AND (%s::text IS NULL OR customer_id::text = %s)
+        """,
+        (pnr, customer, customer),
+    )
     if booking is None:
         raise errors.booking_not_found(pnr)
 

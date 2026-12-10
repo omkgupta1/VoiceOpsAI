@@ -51,6 +51,11 @@ export const config = {
   // unhelpful "fetch failed" rather than a connection refused.
   aiServiceUrl: get('AI_SERVICE_URL', 'http://127.0.0.1:8000'),
 
+  // The flight service, for the admin console's direct cancellations: they go
+  // through the same eligibility rules as the agent's.
+  flightApiUrl: get('FLIGHT_API_BASE_URL', 'http://127.0.0.1:8002'),
+  // Jaeger's query API, read by the admin console's trace view.
+  jaegerUrl: get('JAEGER_QUERY_URL', 'http://127.0.0.1:16686'),
   jwtSecret: get('JWT_SECRET', 'dev-only-change-me'),
   jwtExpiresIn: get('JWT_EXPIRES_IN', '8h'),
 } as const;

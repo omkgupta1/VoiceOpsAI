@@ -14,17 +14,16 @@ import { describe, expect, it } from 'vitest';
 import { ROLES, PERMISSIONS, can, ROLE_PERMISSIONS, type Permission, type Role } from './rbac.js';
 
 const EXPECTED: Record<Role, Permission[]> = {
-  USER: ['voice:use'],
-  CX_AGENT: ['voice:use', 'calls:read', 'conversations:read', 'calls:escalate'],
+  USER: ['voice:use', 'profile:update', 'trips:read'],
   SUPERVISOR: [
-    'voice:use', 'calls:read', 'conversations:read', 'calls:escalate',
-    'jobs:read', 'jobs:retry', 'failures:read', 'analytics:read',
+    'voice:use', 'profile:update', 'calls:read', 'conversations:read', 'calls:escalate',
+    'tickets:work', 'customers:read', 'analytics:read',
   ],
-  ADMIN: [...PERMISSIONS],
+  ADMIN: PERMISSIONS.filter((p) => p !== 'trips:read'),
 };
 
 describe('the permission matrix', () => {
-  // One assertion per cell: 4 roles x 10 permissions.
+  // One assertion per cell: 3 roles x 17 permissions.
   for (const role of ROLES) {
     for (const permission of PERMISSIONS) {
       const expected = EXPECTED[role].includes(permission);
@@ -38,15 +37,17 @@ describe('the permission matrix', () => {
 describe('privilege only increases up the hierarchy', () => {
   // Without this, reorganising the table could give an agent something a
   // supervisor lacks — which reads as a promotion and behaves as a hole.
+  // A customer's own-trips view is theirs alone; everything else a customer
+  // can do, staff can do too.
   const ladder: [Role, Role][] = [
-    ['USER', 'CX_AGENT'],
-    ['CX_AGENT', 'SUPERVISOR'],
+    ['USER', 'SUPERVISOR'],
     ['SUPERVISOR', 'ADMIN'],
   ];
-
   for (const [lower, higher] of ladder) {
     it(`${higher} has everything ${lower} has`, () => {
-      const missing = PERMISSIONS.filter((p) => can(lower, p) && !can(higher, p));
+      const missing = PERMISSIONS.filter(
+        (p) => p !== 'trips:read' && can(lower, p) && !can(higher, p),
+      );
       expect(missing).toEqual([]);
     });
   }
@@ -54,14 +55,18 @@ describe('privilege only increases up the hierarchy', () => {
 
 describe('the denials that would matter most', () => {
   const critical: [Role, Permission][] = [
-    ['CX_AGENT', 'jobs:retry'],
-    ['CX_AGENT', 'analytics:read'],
-    ['CX_AGENT', 'users:manage'],
+    ['USER', 'calls:read'],
+    ['USER', 'customers:read'],
+    ['USER', 'refunds:decide'],
+    ['USER', 'bookings:cancel'],
+    ['SUPERVISOR', 'refunds:decide'],
+    ['SUPERVISOR', 'bookings:cancel'],
+    ['SUPERVISOR', 'audit:read'],
     ['SUPERVISOR', 'users:manage'],
     ['SUPERVISOR', 'config:manage'],
-    ['USER', 'calls:read'],
+    ['SUPERVISOR', 'trips:read'],
+    ['ADMIN', 'trips:read'],
   ];
-
   for (const [role, permission] of critical) {
     it(`${role} must never ${permission}`, () => {
       expect(can(role, permission)).toBe(false);

@@ -1021,22 +1021,25 @@ classify from the status code**, because real upstreams rarely tell you.
 - Guard: `{ preHandler: requires('jobs:read') }`.
 
 ### RBAC (`auth/rbac.ts`): a **table**, not scattered `if (role === …)`
-| Permission | USER | CX_AGENT | SUPERVISOR | ADMIN |
-|---|:-:|:-:|:-:|:-:|
-| `voice:use` | ● | ● | ● | ● |
-| `calls:read` | | ● | ● | ● |
-| `conversations:read` | | ● | ● | ● |
-| `calls:escalate` | | ● | ● | ● |
-| `jobs:read` | | | ● | ● |
-| `jobs:retry` | | | ● | ● |
-| `failures:read` | | | ● | ● |
-| `analytics:read` | | | ● | ● |
-| `users:manage` | | | | ● |
-| `config:manage` | | | | ● |
+| Permission | USER (customer) | SUPERVISOR | ADMIN |
+|---|:-:|:-:|:-:|
+| `voice:use` | ● | ● | ● |
+| `profile:update` | ● | ● | ● |
+| `trips:read` (own bookings, refunds, calls, tickets) | ● | | |
+| `calls:read` · `conversations:read` · `calls:escalate` | | ● | ● |
+| `tickets:work` (claim / resolve escalations) | | ● | ● |
+| `customers:read` | | ● | ● |
+| `analytics:read` | | ● | ● |
+| `jobs:read` · `jobs:retry` · `failures:read` | | | ● |
+| `refunds:decide` · `bookings:cancel` | | | ● |
+| `audit:read` (audit log + traces) | | | ● |
+| `users:manage` · `config:manage` | | | ● |
 
-SUPERVISOR = CX_AGENT + 4; ADMIN = all 10. **Privilege only increases up the
-hierarchy** (tested). `users:manage`/`config:manage` exist but **no endpoint
-uses them yet**. Why a table: scattered checks drift ("someone copies the wrong
+**Three roles since Dec 2026** (CX agents folded into supervisors; the enum
+value stays because Postgres can't drop one cheaply). Privilege increases
+USER → SUPERVISOR → ADMIN except `trips:read`, which is the customer's alone:
+staff have no trips, and read other people's through `customers:read`. ADMIN is
+"everything except `trips:read`". 17 permissions × 3 roles, all tested. Why a table: scattered checks drift ("someone copies the wrong
 condition and a CX agent can requeue jobs"). A table can be read in seconds and
 tested exhaustively.
 
@@ -1263,16 +1266,16 @@ pulls the trace from Jaeger's API, and asserts it spans the services.
 
 ## 17. Testing and CI
 
-### 289 tests, 8 suites (was 266 before phone calls, 253 before real-time calls, 202 / 7 before MCP, 131 / 6 before Dec 2026)
+### 322 tests, 8 suites (was 289 before the three portals, 266 before phone calls, 253 before real-time calls, 202 / 7 before MCP, 131 / 6 before Dec 2026)
 | Suite | Count | Needs | Where |
 |---|---|---|---|
 | Queue unit (backoff 6, errors 13, models 4, propagation 4) | 27 | nothing | `packages/queue-py/tests/` |
 | Queue integration | 10 | **real Redis** | `test_queue.py` |
-| AI service (gate 11, flows 6, Groq LLM 14, fallback + degraded turns 19, Groq STT 9, MCP client 14, confirmation token 3, real-time brain 13, **phone calls 23** + 4 live MCP integration) | 116 | unit: nothing (stub tools; MCP tested against an in-process server). Integration: `make up` | `services/ai/tests/` |
-| **MCP tool server (Dec 2026)**: tool handlers + ID cleanup, token mint/verify, the 9 tools over real MCP in-process, bearer/Host/Origin over HTTP | 40 | nothing | `services/mcp-tools/tests/` |
+| AI service (gate 11, flows 6, Groq LLM 14, fallback + degraded turns 19, Groq STT 9, MCP client 14, confirmation token 3, real-time brain 13, phone calls 23, **caller scope 10** + 4 live MCP integration) | 127 | unit: nothing (stub tools; MCP tested against an in-process server). Integration: `make up` | `services/ai/tests/` |
+| **MCP tool server (Dec 2026)**: tool handlers + ID cleanup, token mint/verify, the 9 tools over real MCP in-process, bearer/Host/Origin over HTTP, **customer scope** | 42 | nothing | `services/mcp-tools/tests/` |
 | **Flight service unit (Dec 2026)**: AirLabs parsing, status mapping, codeshares, key never leaks (body + tracing), error classification, local times | 29 | nothing (`httpx.MockTransport`) | `services/flight-mock/tests/test_airlabs.py` |
-| API RBAC matrix | 52 | nothing | `rbac.test.ts` (vitest) |
-| API HTTP lifecycle | 15 | Postgres + Redis | `app.integration.test.ts` via `app.inject()` |
+| API RBAC matrix (3 roles × 17 permissions + ladder + critical denials) | 67 | nothing | `rbac.test.ts` (vitest) |
+| API HTTP lifecycle (+ customer sees only own trips/calls, refund decided once + audited) | 20 | Postgres + Redis + `make demo` logins | `app.integration.test.ts` via `app.inject()` |
 | Voice loop | 5 spoken cases on **live** flights/bookings read from the DB (was hard-coded AI858/7MGFXC, deleted by the real-data reset) | real models + Piper audio | `make test-voice`, local only |
 
 Philosophy (be ready to defend each):
@@ -1885,8 +1888,21 @@ how you'd fix it: one transaction with `SELECT … FOR UPDATE`, or a conditional
 Blob → FormData; `AudioContext` + `AnalyserNode` for the level meter; the reply
 is base64 WAV played back.
 
-**Q: How do you handle permissions in the UI?** Hide nav entries and skip
-fetches the role can't use; the API is still the real enforcement.
+**Q: How do you handle permissions in the UI?** Three portals, one per role,
+each with its own navigation, so nobody sees a link they can't use. A role gate
+in the shell sends you to your own portal if you open another's URL. The API is
+still the real enforcement: every endpoint checks the token's role, and a
+customer's queries are scoped by the customer id inside the signed token.
+
+**Q: How do light and dark mode work without a flash?** Every colour is a CSS
+variable; dark mode is one block of overrides on `[data-theme="dark"]`. A tiny
+inline script in `<head>` reads the saved choice (or the OS setting) and sets the
+attribute before the first paint, so the page never renders in the wrong theme.
+
+**Q: Why are status colours inline styles, not Tailwind classes?** Tailwind
+only generates classes it can see in the source. `text-[var(--color-${tone})]`
+is built at runtime, so it compiles to nothing. A style object from one status
+map can't be dropped, and keeps every status the same colour on every screen.
 
 **Q: Why poll instead of WebSockets?** A 3s poll on one page is simple and
 sufficient; with more live screens, SSE or WebSockets would be the next step.
@@ -2677,4 +2693,216 @@ NOT_YOUR_CALL for someone else's call); the tunnel exposes only the stream.
 **Not yet verified:** a real call to a real phone. Blocked by the Twilio trial
 (above); waiting on Om's decision: upgrade Twilio, or check the Student Pack
 (~2026-12-13) for telephony credit.
+
+### 2026-12-10: Three portals, phase A (backend): accounts, "own bookings only", refunds, escalations, audit
+
+**Asked by Om:** a real airline-support site with three separately designed
+portals. Customers see only their own flights, refunds and calls, and only they
+can cancel their own bookings. Supervisors get escalated queries. Admins get all
+access: refund approval, cancellations, and every log and trace. Ten-plus demo
+customers with different numbers of bookings, and more real AirLabs flights.
+**Decided with Om:** CX agents folded into Supervisor (3 roles); an admin
+approves every refund; the customer portal is read-only, so changes happen only by
+talking to the agent; the support panel offers live call, typed chat and Call
+my phone (Hold to talk goes). Built in two phases: backend first (this), UI next.
+
+**"Only your own bookings": enforced at every hop, not in the UI:**
+1. **Login → token.** `users.customer_id` links a login to a customer; the JWT
+   carries `customerId` (read from the DB at login).
+2. **API → AI.** The API adds `x-voiceops-customer` from the *token*; the
+   browser never reaches the AI service, so it can't set it.
+3. **AI → tools.** A context variable holds the caller for the request (or the
+   real-time turn's task, which doesn't inherit it, so the brain sets it each
+   turn). The MCP client puts it in `_meta` (`voiceops/customer`).
+4. **Tools → flight service.** mcp-tools sends `X-VoiceOps-Customer`; the
+   flight service adds `AND b.customer_id = …` to the one query every booking
+   route uses. Someone else's booking is **404, not 403**: a 403 would confirm
+   the reference exists.
+5. **Confirmation token v2** signs `tool|PNR|customer|expiry`. A token minted in
+   a customer's conversation is useless replayed without that scope or for
+   another customer. Known-answer test updated in both copies.
+6. **Calls:** a customer can only continue their own call (`CALL_NOT_FOUND`
+   otherwise); new calls record `customer_id` and `started_by`.
+Verified live: Arjun asking for Imran's PNR → `BOOKING_NOT_FOUND`; Imran → his
+booking; and direct flight-service checks: 404 for Arjun on booking, refunds and
+reschedule options, 200 for Imran and for staff.
+
+**The agent knows who's calling.** A customer's turn gets a second system
+message: name, tier, and their bookings (reference, flight, route, IST time,
+status). "Which flights do I have?" now works without a reference. Details still
+come from `get_booking`, which is what the gate watches, so this doesn't loosen it.
+
+**Faced → fixed:**
+- **The brief made the agent escalate** when Arjun gave someone else's
+  reference: it saw the reference wasn't in his list and handed off without even
+  looking it up, which would have flooded the supervisors' queue. → One sentence
+  in the brief: "look it up anyway; if not found, say it isn't on your account;
+  that's not a reason to escalate". Re-run: `get_booking` → not found → told
+  politely, no ticket.
+- **Migration clashed** with a trigger and an index 0005 already had. The
+  migration runs in a transaction, so nothing was half-applied; removed both, re-ran.
+- **Demo script wasn't re-runnable**: a seeded RNG regenerated the same refund
+  references (unique violation). References now come from `SystemRandom`; shares
+  and choices stay seeded so the layout is stable.
+- **Real flights are near-term only** (AirLabs schedules cover ~10 hours), so
+  "upcoming with 6h to spare" found almost nothing to refund. Relaxed it; trip
+  history accumulates as the sync marks departed flights' bookings COMPLETED.
+- My own live test would have *really cancelled* a customer's booking if the
+  scope check had failed. Auto-mode blocked it. Since every route shares one
+  lookup, I proved it with read-only requests instead. Lesson: test a
+  safety check without relying on it.
+
+**What else landed:**
+- **Escalations → tickets.** Agent escalation (AI service) or a person's
+  (`/api/calls/:id/escalate`) opens one ticket per call; PLATINUM → HIGH priority.
+  Supervisors claim (atomic `UPDATE … WHERE assigned_to IS NULL`, so two can't
+  take one: 409), release, resolve with a note the customer sees.
+- **Refunds wait for an admin.** Approve → COMPLETED, reject needs a reason;
+  deciding twice is a 409 (`WHERE status IN ('PENDING','PROCESSING')`).
+- **Admin cancels any booking** through the flight service, so the same
+  cut-off and refund rules apply as for the agent.
+- **Audit log** (`audit_log`): logins (and failed ones), profile and password
+  changes, ticket claims and resolutions, refund decisions, cancellations, job
+  requeues; and from the AI service, bookings the agent cancelled or moved
+  (`source = voice`). Never fails the action it records.
+- **Traces in the admin console:** Jaeger's API proxied behind `audit:read`
+  (Jaeger itself stays unexposed), summarised: root route, duration, services, errors.
+- **Admin can't change their own role or deactivate themselves** (409), and a
+  customer login can't become staff (or vice versa): that would break scoping.
+- **Data:** AirLabs widened from 4 to 10 routes (900 queries/month at 3 syncs a
+  day, under the 950 budget); 90 new real flights. `make demo` (also run by
+  `make seed` and CI): 12 customer logins, all with different trip counts
+  (2 → 20), refunds in every state, 5 realistic escalations with transcripts.
+  The sync now weights new bookings per customer, so counts stay uneven.
+
+**Verified:** `make test` 8/8 (322), `make lint` clean, plus live end-to-end
+scripts for every role (403 matrix, ownership, claim race, double decision,
+self-demotion, profile validation, traces).
+
+### 2026-12-10: Three portals, phase B (frontend): the whole UI rebuilt
+
+**What:** replaced the terminal-style dashboard with a flight-support website.
+Pink-to-coral gradients, light and dark themes, and animation throughout. Three
+separate portals, each built for its role:
+
+- **Landing page** (`/`): hero with a plane flying along an SVG arc
+  (`<animateMotion>`), drifting clouds, floating boarding-pass and chat cards,
+  count-up numbers, scroll-reveal sections, and the three portals.
+- **Login**: split screen with an animated brand side; one-click demo accounts
+  (12 travellers, 4 staff); each role lands in its own portal.
+- **My Trips** (customers, read-only): next flight with a live countdown,
+  boarding-pass cards, a trip drawer, a refund tracker with the admin's note,
+  past conversations in plain language, and profile with travel preferences
+  and a membership card. To change a booking you talk to the agent.
+- **Support Desk** (supervisors): escalation queue (claim, release, resolve
+  with a note the customer sees), customer search by name/phone/PNR, call log.
+- **Control Tower** (admins): overview with KPIs, charts and a live audit feed;
+  refund desk (approve/reject); cancel any booking; audit log; trace list and
+  waterfall; job queue; failures; users and roles.
+- **Support panel** in all three: **Voice call** (an orb that scales with
+  your voice), **Call my phone**, **Chat**. Hold-to-talk removed, as asked.
+  Customers see "Looked up your booking"; staff see raw tool calls and timings.
+
+**How:** `motion` for animation (springs, `layoutId` sliding tabs and nav,
+page transitions, modals, drawers), `lucide-react` icons, Plus Jakarta Sans and
+JetBrains Mono. Shared components (`components/ui|shell|flight|support|staff|
+admin|profile.tsx`) so supervisor and admin screens are the same component with
+a `base` path and admin-only props (e.g. `canCancel`). One `useLoad` hook for
+loading, errors, polling and refresh-without-flicker. The old `(dash)` pages and
+`lib/ui.tsx` were deleted.
+
+**Problems and fixes:**
+- **Gradient headline rendered as solid pink blocks.** `.grad-animate` sets
+  the `background` shorthand, which reset `.grad-text`'s `background-clip: text`.
+  Added a combined `.grad-text.grad-animate` rule.
+- **Secondary button invisible on the gradient hero** (white text inherited
+  onto a white card). Variants now set their own text colour.
+- **"Claim" offered on tickets someone else held**, which would 409. Shown
+  only when the ticket is unassigned or already yours.
+- **A `w-48` on a select lost to the base `w-full`** (Tailwind conflicts
+  are resolved by stylesheet order, not class order). The select drops its
+  default width when given one.
+- **Trace list full of `OPTIONS` preflights** from cross-origin calls.
+  Filtered out of the list.
+- **The phone transcript used a staff-only endpoint.** A customer would get
+  403. Customers now read their own call through `/api/me/calls/:id`.
+
+**Verified:** typecheck and `make lint` clean, and a production `next build`
+of all 35 routes (built in a copy so the dev server wasn't touched). Then
+headless Chrome as each role on every page in both themes: no page errors, no
+failed API calls. A customer opening `/admin` or `/desk` lands back on `/my`.
+Screenshots reviewed. Ran a live chat in the browser as a traveller with 2
+bookings: the agent listed exactly those 2. No destructive actions were
+clicked; approve, reject, cancel and resolve were verified at the API level in
+phase A.
+
+### 2026-12-10: Layout fixes, and "Talk to the agent" from a specific flight
+
+**Om reported** two layout bugs with screenshots:
+1. On the login page the headline was cut off at the bottom.
+2. On Past conversations the whole page scrolled sideways under the sidebar.
+
+He also asked that tapping "Talk to the agent" on a flight should give the
+agent that booking, have it ask "is this about this flight?", and then carry on
+without the customer reading out the PNR.
+
+**Layout: what was wrong and how it was fixed**
+- **Sideways scroll (the real bug):** a CSS grid column of `1fr` means
+  `minmax(auto, 1fr)`: it can't shrink below its content's minimum width. A
+  long message with `truncate` (no wrapping) has a huge minimum width, so the
+  column, and the page, grew wider than the window. On small screens, grids with
+  no column template at all fall back to an `auto` column, with the same effect.
+  Fix: every custom grid uses `minmax(0, 1fr)`, and every responsive grid has a
+  base `grid-cols-1` (Tailwind v4 makes that `minmax(0, 1fr)`).
+- **Found the rest automatically:** a headless-Chrome script loads every page
+  of every portal (and a detail page of each kind) at 1280, 1024, 768 and 390px
+  wide, checks `scrollWidth > clientWidth`, and names the element sticking out.
+  It found 6 more (history on tablet and phone, ticket detail on phone, users on
+  phone). Now zero.
+- **Login headline cut off:** the brand panel was as tall as the form side
+  (long account list), so its bottom-aligned headline sat below the fold. It is
+  now `sticky` and exactly one screen tall. The plane flies along the dashed
+  route through SVG `<animateMotion>` (with `slice`, so it isn't stretched), and
+  the route no longer crosses the text. The blurry pill "clouds" are real clouds.
+- **The page jumped on every chat reply:** `scrollIntoView` scrolls every
+  scrollable ancestor, including the window. The chat now scrolls only its
+  own box.
+- **Mobile:** the flight banner squeezed its text into a one-word column (a
+  `min-w-0` text block next to a button). It now has a minimum width, so the
+  button wraps underneath. Tab icons hide on narrow screens so a row of tabs
+  stays one row.
+- Hid "0 messages" calls (ended before anyone spoke) from a customer's history.
+
+**Flight context: how it works**
+- `services/ai/app/core/focus.py`. `focus_pnr` on a new chat turn, a WebRTC
+  offer or a phone dial. The booking is looked up **scoped to the signed-in
+  customer**; anyone else's reference is ignored (the call just starts
+  normally), and staff have no bookings to pin.
+- The opening line is **written by the server, not the model**: the same every
+  time, no LLM round trip, and saved as the agent's first turn. So when the
+  customer says "yes", the model sees exactly what it asked. Spoken calls leave
+  the PNR out (hard to follow by ear); chat shows it.
+- The PNR is stored in `calls.metadata.focus_pnr`, and every later turn's brief
+  includes the booking. The brief tells the model to use that PNR without asking
+  for it, but still to call `get_booking` and read back any change for an
+  explicit yes. **Pinning a booking is not permission to change it.** The
+  confirmation gate is untouched.
+- `GET /api/voice/focus/:pnr` previews the line, so the chat shows the
+  question at once with one-tap **Yes, this flight** / **No, something else**.
+  A wrong or foreign PNR gives a 404 and the banner silently disappears.
+- Real-time calls: the brain speaks the opener instead of the usual greeting,
+  and now sends every greeting to the browser too, so it appears in the
+  transcript.
+
+**Verified:**
+- 10 new tests (`tests/test_focus.py`), including the full chat path: the
+  opener is in the model's history, the booking in its system brief.
+- `make test` 8/8; `make lint` clean.
+- Live, read-only, as Imran: the opener named his flight; "yes" understood;
+  "which gate and seat?" answered by calling `get_booking` on the pinned PNR,
+  never asking for it.
+- Arjun and the admin get 404 for Imran's PNR; Arjun's chat pinned to it
+  started as an ordinary chat.
+- In the browser: trip drawer → banner → question with Yes/No → answer. No
+  sideways scroll, no page jump.
 

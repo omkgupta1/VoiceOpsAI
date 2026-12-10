@@ -6,6 +6,7 @@ import { z } from 'zod';
 import { query, queryOne } from '../lib/db.js';
 import { rejectIfNotUuid } from '../lib/ids.js';
 import { requires, type TokenPayload } from '../auth/plugin.js';
+import { audit } from '../lib/audit.js';
 
 const ListQuery = z.object({
   status: z.string().optional(),
@@ -115,6 +116,16 @@ export async function callRoutes(app: FastifyInstance): Promise<void> {
         error: { code: 'CALL_NOT_FOUND', message: `No call ${id}`, retryable: false },
       });
     }
+    // Into the supervisors' queue, once per call.
+    await query(
+      `INSERT INTO support_tickets (reference, call_id, customer_id, subject, priority)
+       SELECT 'TK' || lpad((floor(random() * 1000000))::int::text, 6, '0'), c.id, c.customer_id,
+              left(coalesce(c.escalation_reason, 'Escalated'), 200), 'HIGH'
+         FROM calls c
+        WHERE c.id = $1 AND NOT EXISTS (SELECT 1 FROM support_tickets t WHERE t.call_id = c.id)`,
+      [id],
+    );
+    await audit(request, 'call.escalated', { type: 'call', id }, { reason });
     return updated;
   });
 }

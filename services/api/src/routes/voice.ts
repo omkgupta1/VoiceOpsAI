@@ -32,6 +32,10 @@ async function forward(
         // the operator who made it.
         'x-voiceops-user': user.sub,
         'x-voiceops-role': user.role,
+        // Which customer the conversation is for. From the token the API
+        // signed, never from the request: this is what limits a customer to
+        // their own bookings, all the way down to the flight service.
+        ...(user.customerId ? { 'x-voiceops-customer': user.customerId } : {}),
       },
       body: init.body,
       signal: AbortSignal.timeout(180_000),
@@ -150,6 +154,21 @@ export async function voiceRoutes(app: FastifyInstance): Promise<void> {
     return reply.code(status).send(body);
   });
 
+  // ---- A conversation started from one booking ----
+
+  // What the agent will open with if the customer starts from this booking.
+  // The AI service checks the booking is theirs; anyone else's is a 404.
+  app.get('/api/voice/focus/:pnr', { preHandler: requires('voice:use') }, async (request, reply) => {
+    const { pnr } = request.params as { pnr: string };
+    if (!/^[A-Za-z0-9]{6}$/.test(pnr)) {
+      return reply.code(400).send({
+        error: { code: 'INVALID_PNR', message: 'Not a booking reference', retryable: false },
+      });
+    }
+    const { status, body } = await forward(request, `/v1/focus/${pnr.toUpperCase()}`, { method: 'GET' });
+    return reply.code(status).send(body);
+  });
+
   // ---- Phone calls: the agent rings a verified number through Twilio ----
 
   app.get('/api/voice/phone/status', { preHandler: requires('voice:use') }, async (request, reply) => {
@@ -159,14 +178,14 @@ export async function voiceRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/api/voice/phone/calls', { preHandler: requires('voice:use') }, async (request, reply) => {
     const user = request.user as TokenPayload;
-    const { to } = (request.body ?? {}) as { to?: unknown };
+    const { to, focus_pnr } = (request.body ?? {}) as { to?: unknown; focus_pnr?: unknown };
     if (typeof to !== 'string' || !to.trim()) {
       return reply.code(400).send({
         error: { code: 'INVALID_NUMBER', message: 'Say which number to ring', retryable: false },
       });
     }
     const { status, body } = await forward(request, '/v1/phone/calls', {
-      body: JSON.stringify({ to }),
+      body: JSON.stringify({ to, ...(typeof focus_pnr === 'string' ? { focus_pnr } : {}) }),
       contentType: 'application/json',
     });
     const callId = (body as { call_id?: string } | null)?.call_id;

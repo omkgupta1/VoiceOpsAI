@@ -50,9 +50,11 @@ class Settings(BaseSettings):
     # seed otherwise — so CI and a fresh clone work offline without configuration.
     flight_data_source: str = ""
     airlabs_api_key: str = ""
-    # One query per route per sync. Four routes, three syncs a day is ~360 of the
-    # free plan's 1,000 queries a month.
-    airlabs_routes: str = "DEL-BOM,BOM-DEL,DEL-BLR,BLR-DEL"
+    # One query per route per sync. Ten routes, three syncs a day is 900 of the
+    # free plan's 1,000 queries a month (Dec 2026: was four, widened so a dozen
+    # demo customers have trips on more of the network). Don't add more without
+    # syncing less often: the monthly budget below stops the sync, not the bill.
+    airlabs_routes: str = "DEL-BOM,BOM-DEL,DEL-BLR,BLR-DEL,BOM-BLR,BLR-BOM,DEL-HYD,HYD-DEL,DEL-CCU,BOM-GOI"
     # Hard stop for the month, under the plan's 1,000 to leave room for mistakes.
     airlabs_monthly_budget: int = 950
     # On-demand lookups (a caller asks about a flight we have not synced) are

@@ -15,7 +15,7 @@ from __future__ import annotations
 import asyncio
 from typing import Any
 
-from fastapi import APIRouter
+from fastapi import APIRouter, Depends
 from pipecat.transports.base_transport import TransportParams
 from pipecat.transports.smallwebrtc.connection import SmallWebRTCConnection
 from pipecat.transports.smallwebrtc.request_handler import (
@@ -25,8 +25,9 @@ from pipecat.transports.smallwebrtc.request_handler import (
     SmallWebRTCRequestHandler,
 )
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
+from app.core import caller as callers
 from app.realtime.pipeline import run_call
 
 router = APIRouter(prefix="/v1/realtime", tags=["realtime"])
@@ -41,6 +42,8 @@ class Offer(BaseModel):
     type: str
     pc_id: str | None = None
     restart_pc: bool | None = None
+    # Start the call about one of the caller's bookings (app/core/focus.py).
+    focus_pnr: str | None = Field(None, max_length=12)
 
 
 class Candidate(BaseModel):
@@ -54,23 +57,28 @@ class Candidates(BaseModel):
     candidates: list[Candidate]
 
 
-async def _start_call(connection: SmallWebRTCConnection) -> None:
-    transport = SmallWebRTCTransport(
-        webrtc_connection=connection,
-        params=TransportParams(audio_in_enabled=True, audio_out_enabled=True),
-    )
-    task = asyncio.create_task(run_call(transport, channel="browser-realtime"))
-    _calls.add(task)
-    task.add_done_callback(_calls.discard)
+def _starter(caller: callers.Caller, focus_pnr: str | None = None):
+    async def start_call(connection: SmallWebRTCConnection) -> None:
+        transport = SmallWebRTCTransport(
+            webrtc_connection=connection,
+            params=TransportParams(audio_in_enabled=True, audio_out_enabled=True),
+        )
+        task = asyncio.create_task(
+            run_call(transport, channel="browser-realtime", caller=caller, focus_pnr=focus_pnr))
+        _calls.add(task)
+        task.add_done_callback(_calls.discard)
+    return start_call
 
 
 @router.post("/offer")
-async def offer(body: Offer) -> dict[str, Any]:
-    """Answer a browser's WebRTC offer and start the call."""
+async def offer(
+    body: Offer, caller: callers.Caller = Depends(callers.from_headers),
+) -> dict[str, Any]:
+    """Answer a browser's WebRTC offer and start the call, scoped to whoever asked."""
     answer = await _handler.handle_web_request(
         SmallWebRTCRequest(sdp=body.sdp, type=body.type, pc_id=body.pc_id,
                            restart_pc=body.restart_pc),
-        _start_call,
+        _starter(caller, body.focus_pnr),
     )
     return answer or {}
 

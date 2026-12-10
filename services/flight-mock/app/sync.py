@@ -137,6 +137,9 @@ async def _add_bookings(conn) -> dict[str, Any]:
         row["id"]
         for row in await (await conn.execute("SELECT id FROM customers ORDER BY phone")).fetchall()
     ]
+    # Unevenly, so the demo accounts differ: some customers fly a lot, some
+    # rarely. Weight by position, the same every run.
+    weights = _customer_weights(len(customers))
     if not customers:
         return {"bookings_created": 0, "note": "no customers yet — run `make seed`"}
 
@@ -157,8 +160,16 @@ async def _add_bookings(conn) -> dict[str, Any]:
         rng = random.Random(f"{flight['flight_number']}|{flight['scheduled_departure'].isoformat()}")
         count = rng.choices(*_BOOKINGS_PER_FLIGHT)[0]
         for _ in range(count):
-            created += await _insert_booking(conn, rng, flight["id"], rng.choice(customers))
+            customer = rng.choices(customers, weights=weights)[0]
+            created += await _insert_booking(conn, rng, flight["id"], customer)
     return {"bookings_created": created}
+
+
+def _customer_weights(count: int) -> list[int]:
+    """1, 2, 3 … shuffled by a fixed seed: frequent and rare flyers, stable across runs."""
+    weights = list(range(1, count + 1))
+    random.Random("voiceops-customers").shuffle(weights)
+    return weights
 
 
 async def _insert_booking(conn, rng: random.Random, flight_id: Any, customer_id: Any) -> int:

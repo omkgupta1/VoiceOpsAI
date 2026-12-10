@@ -65,8 +65,8 @@ CUSTOMERS = [
 STAFF = [
     ("admin@voiceops.ai", "Om Gupta", "ADMIN"),
     ("supervisor@voiceops.ai", "Divya Rao", "SUPERVISOR"),
-    ("agent1@voiceops.ai", "Rohan Das", "CX_AGENT"),
-    ("agent2@voiceops.ai", "Fatima Sheikh", "CX_AGENT"),
+    ("agent1@voiceops.ai", "Rohan Das", "SUPERVISOR"),
+    ("agent2@voiceops.ai", "Fatima Sheikh", "SUPERVISOR"),
 ]
 
 INTENTS = [

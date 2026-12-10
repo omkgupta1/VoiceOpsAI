@@ -14,7 +14,7 @@ from dataclasses import dataclass, field
 import voiceops_telemetry as telemetry
 from voiceops_telemetry import metrics
 
-from app.core import persistence
+from app.core import caller, persistence
 from app.orchestrator.turn import TurnResult
 from app.providers.base import Message
 
@@ -90,6 +90,27 @@ async def persist(
         call_id=call_id, intent=result.intent,
         escalated=result.escalated, escalation_reason=escalation_reason,
     )
+
+    who = caller.current()
+    if result.escalated:
+        # Into the supervisors' queue. The call row only says it was escalated;
+        # the ticket is what a person picks up, claims and resolves.
+        owner = await persistence.call_owner(call_id)
+        await persistence.open_ticket(
+            call_id=call_id, customer_id=(owner or {}).get("customer_id"),
+            reason=escalation_reason,
+        )
+    for done in result.tool_invocations:
+        # Changes the agent made, for the admin's audit log next to the ones
+        # people made with buttons.
+        if done.ok and done.name in ("cancel_booking", "reschedule_booking"):
+            await persistence.audit(
+                action="booking.cancelled" if done.name == "cancel_booking"
+                else "booking.rescheduled",
+                target_type="booking", target_id=str(done.arguments.get("pnr", "")).upper(),
+                details={"call_id": call_id, "arguments": done.arguments},
+                actor_id=who.user, actor_role=who.role, source="voice",
+            )
 
     record_outcome(call_id, result)
 
