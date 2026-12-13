@@ -28,7 +28,10 @@ NODE_ENV_SETUP := export PATH="$$HOME/.local/share/fnm/aliases/default/bin:$$PAT
         test test-unit test-integration test-load test-realtime lint lint-fix \
         migrate migrate-status seed reference db-reset chaos chaos-status chaos-off \
         sync-flights flights-status \
-        ai eval test-gate test-voice worker queue test-queue api test-rbac web
+        ai eval test-gate test-voice worker queue test-queue api test-rbac web \
+        prod-build prod-up prod-ps prod-logs prod-down \
+        server-ssh server-bootstrap server-env server-sync server-deploy server-first-run \
+        server-ps server-logs server-timer server-releases
 
 help: ## Show this help
 	@echo ""
@@ -215,3 +218,81 @@ clean: ## Stop the stack and delete its data volumes (keeps models)
 nuke: ## clean + delete downloaded models
 	@$(MAKE) clean
 	@rm -rf $(MODELS_DIR)
+
+# ---------- Production stack, on this machine ----------
+#
+# The same images and compose file the server runs (deploy/), for trying a
+# release locally before it ships. Its own project name and, via PROD_ENV, its
+# own ports and throwaway secrets, so it runs next to the dev stack.
+# See docs/deploy.md.
+
+PROD_ENV ?= deploy/.env
+PROD = docker compose -p voiceops-prodtest --env-file $(PROD_ENV) -f deploy/compose.yml
+
+prod-build: vendor ## Build every production image (PROD_ENV=path/to/.env)
+	@test -f $(PROD_ENV) || { echo "  no $(PROD_ENV): copy deploy/.env.example and fill it in"; exit 1; }
+	@$(PROD) --profile tools build
+
+prod-up: ## Migrate, then start the production stack locally (PROD_ENV=...)
+	@$(PROD) run --rm setup
+	@$(PROD) up -d --remove-orphans
+	@$(PROD) ps --format 'table {{.Service}}\t{{.Status}}'
+
+prod-ps: ## Status of the local production stack
+	@$(PROD) ps --format 'table {{.Service}}\t{{.Status}}'
+
+prod-logs: ## Tail the local production stack's logs (S=service for one)
+	@$(PROD) logs -f --tail 100 $(S)
+
+prod-down: ## Stop the local production stack and delete its data
+	@$(PROD) down -v
+
+# ---------- The production server (see docs/deploy.md) ----------
+# VM_HOST defaults to the domain; before DNS points at the server, pass the IP:
+#   make server-bootstrap VM_HOST=20.x.x.x
+
+VM_HOST ?= voice-ops.live
+VM_USER ?= voiceops
+VM_KEY  ?= $(HOME)/.ssh/voiceops_azure
+VM_DIR  := /opt/voiceops
+VM_SSH   = ssh -i $(VM_KEY) -o StrictHostKeyChecking=accept-new $(VM_USER)@$(VM_HOST)
+VM_DC    = cd $(VM_DIR) && docker compose -p voiceops --env-file deploy/.env -f deploy/compose.yml
+
+server-ssh: ## Open a shell on the production server
+	@$(VM_SSH)
+
+server-bootstrap: ## One-time server prep: Docker, swap, SSH keys-only, auto security updates
+	@$(VM_SSH) 'sudo bash -s' < deploy/server/bootstrap.sh
+
+server-env: ## Copy deploy/.env (production secrets) to the server, readable only by its owner
+	@test -f deploy/.env || { echo "  no deploy/.env: copy deploy/.env.example and fill it in from 1Password"; exit 1; }
+	@# Streamed, not rsync'd: umask 077 makes it 600 from the moment it exists
+	@# (macOS's rsync has no --chmod=F600).
+	@$(VM_SSH) 'mkdir -p $(VM_DIR)/deploy && umask 077 && cat > $(VM_DIR)/deploy/.env' < deploy/.env
+	@echo "  deploy/.env copied (mode 600)"
+
+server-sync: vendor ## Copy the code to the server (secrets and local state excluded)
+	@rsync -az --delete --exclude-from=deploy/rsync-exclude.txt -e "ssh -i $(VM_KEY)" \
+	  ./ $(VM_USER)@$(VM_HOST):$(VM_DIR)/
+	@echo "  code synced to $(VM_HOST):$(VM_DIR)"
+
+server-deploy: server-sync ## Sync the code, then build, migrate and restart on the server
+	@$(VM_SSH) '$(VM_DIR)/deploy/server/deploy.sh'
+
+server-first-run: ## Fill an empty production database (reference data, real flights, demo)
+	@$(VM_SSH) '$(VM_DIR)/deploy/server/first-run.sh'
+
+server-timer: server-sync ## Install/refresh the 5-minute auto-deploy timer on the server
+	@$(VM_SSH) 'sudo install -m 644 $(VM_DIR)/deploy/server/systemd/voiceops-deploy.* /etc/systemd/system/ \
+	  && sudo systemctl daemon-reload && sudo systemctl enable --now voiceops-deploy.timer \
+	  && systemctl list-timers voiceops-deploy.timer --no-pager'
+
+server-releases: ## What the auto-deploy did recently, and which commit is live
+	@$(VM_SSH) 'echo "live: $$(cat /var/lib/voiceops/deployed 2>/dev/null || echo none yet)"; \
+	  journalctl -u voiceops-deploy -n 30 --no-pager -o cat'
+
+server-ps: ## Container status on the server
+	@$(VM_SSH) '$(VM_DC) ps --format "table {{.Service}}\t{{.Status}}"'
+
+server-logs: ## Tail logs on the server (S=service for one)
+	@$(VM_SSH) -t '$(VM_DC) logs -f --tail 100 $(S)'

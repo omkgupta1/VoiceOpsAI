@@ -1,0 +1,304 @@
+# VoiceOps: production stack, one server.
+#
+# On the server this directory holds just three files: this one, Caddyfile and
+# a .env (from .env.example, filled in from the password manager; never
+# committed). Images come prebuilt from the registry:
+#
+#     docker compose pull
+#     docker compose run --rm setup          # migrations, before the apps
+#     docker compose up -d --remove-orphans
+#
+# Locally, `make prod-build` and `make prod-up` build the same images and run
+# this file against them (see docs/deploy.md).
+#
+# Network layout
+# --------------
+# Only Caddy is published on public ports (80/443). Everything else talks over
+# the private `internal` network by service name.
+#
+# The exception is `ai`. Browser calls are WebRTC: the audio is UDP, straight
+# between the browser and the AI service, on ports it picks per call. Docker
+# can't publish a range like that cheaply, so `ai` shares the host's network
+# (network_mode: host). Consequences, all handled below:
+#   * it reaches Postgres, Redis, the tool server and Jaeger on 127.0.0.1,
+#     where those publish loopback-only ports;
+#   * it listens on the `internal` network's gateway address (172.30.0.1), which
+#     the API container can reach and the internet can't;
+#   * the cloud firewall allows the UDP range for the audio, and nothing else.
+
+name: voiceops
+
+x-logging: &logging
+  # Docker keeps container logs forever by default; on a 32GB disk that is an
+  # outage with a delay. Three 10MB files per container, then rotate.
+  driver: json-file
+  options: { max-size: "10m", max-file: "3" }
+
+x-otel: &otel
+  OTEL_EXPORTER_OTLP_ENDPOINT: http://jaeger:4318
+  LOG_LEVEL: ${LOG_LEVEL:-info}
+  LOG_FORMAT: json
+  ENV: production
+
+networks:
+  internal:
+    ipam:
+      config:
+        # Fixed, so the AI service has a known address to bind to.
+        - subnet: 172.30.0.0/24
+          gateway: 172.30.0.1
+
+volumes:
+  postgres-data:
+  redis-data:
+  caddy-data:
+  caddy-config:
+
+services:
+  # ---------- Edge ----------
+
+  caddy:
+    image: caddy:2.10-alpine
+    restart: unless-stopped
+    ports:
+      - "${HTTP_PORT:-80}:80"
+      - "${HTTPS_PORT:-443}:443"
+      - "${HTTPS_PORT:-443}:443/udp"   # HTTP/3
+    environment:
+      DOMAIN: ${DOMAIN:?set DOMAIN in .env}
+    volumes:
+      - ./Caddyfile:/etc/caddy/Caddyfile:ro
+      # Certificates live here. Losing this volume means re-issuing them, and
+      # Let's Encrypt rate-limits that, so it is a named volume, not a tmpfs.
+      - caddy-data:/data
+      - caddy-config:/config
+    networks: [internal]
+    depends_on:
+      web: { condition: service_healthy }
+      api: { condition: service_healthy }
+    mem_limit: 128m
+    logging: *logging
+
+  # ---------- Apps ----------
+
+  web:
+    image: ${IMAGE_REGISTRY:-ghcr.io/omkgupta1}/voiceops-web:${IMAGE_TAG:-latest}
+    build: { context: ../services/web }
+    restart: unless-stopped
+    networks: [internal]
+    mem_limit: 384m
+    logging: *logging
+
+  api:
+    image: ${IMAGE_REGISTRY:-ghcr.io/omkgupta1}/voiceops-api:${IMAGE_TAG:-latest}
+    build: { context: ../services/api }
+    restart: unless-stopped
+    environment:
+      <<: *otel
+      API_PORT: "3000"
+      DATABASE_URL: postgresql://${POSTGRES_USER:-voiceops}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-voiceops}
+      REDIS_URL: redis://redis:6379/0
+      QUEUE_NAMESPACE: ${QUEUE_NAMESPACE:-vo}
+      AI_SERVICE_URL: http://172.30.0.1:8000
+      FLIGHT_API_BASE_URL: http://flight-mock:8002
+      JAEGER_QUERY_URL: http://jaeger:16686
+      JWT_SECRET: ${JWT_SECRET:?set JWT_SECRET}
+      JWT_EXPIRES_IN: ${JWT_EXPIRES_IN:-8h}
+      # Behind Caddy: real client IPs for the per-address login limit.
+      TRUST_PROXY: "true"
+      # Same origin as the portals, so no cross-origin access at all.
+      CORS_ORIGINS: ""
+      # The public demo: shared logins locked, nightly reset, admin reset button.
+      DEMO_MODE: ${DEMO_MODE:-true}
+      DEMO_RESET_HOUR_IST: ${DEMO_RESET_HOUR_IST:-3}
+      LIMIT_TURNS_PER_HOUR: ${LIMIT_TURNS_PER_HOUR:-100}
+      LIMIT_CALLS_PER_HOUR: ${LIMIT_CALLS_PER_HOUR:-15}
+      LIMIT_LOGINS_PER_MINUTE: ${LIMIT_LOGINS_PER_MINUTE:-10}
+    networks: [internal]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      ai: { condition: service_healthy }
+    mem_limit: 384m
+    logging: *logging
+
+  ai:
+    image: ${IMAGE_REGISTRY:-ghcr.io/omkgupta1}/voiceops-ai:${IMAGE_TAG:-latest}
+    build: { context: .., dockerfile: services/ai/Dockerfile }
+    restart: unless-stopped
+    network_mode: host
+    environment:
+      ENV: production
+      LOG_LEVEL: ${LOG_LEVEL:-info}
+      LOG_FORMAT: json
+      AI_BIND: 172.30.0.1
+      AI_PORT: "8000"
+      # Host network, so the loopback ports published below, not service names.
+      DATABASE_URL: postgresql://${POSTGRES_USER:-voiceops}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@127.0.0.1:${PG_HOST_PORT:-5432}/${POSTGRES_DB:-voiceops}
+      REDIS_URL: redis://127.0.0.1:${REDIS_HOST_PORT:-6379}/0
+      QUEUE_NAMESPACE: ${QUEUE_NAMESPACE:-vo}
+      MCP_TOOLS_URL: http://127.0.0.1:${MCP_HOST_PORT:-8003}/mcp
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?set MCP_AUTH_TOKEN}
+      TOOLS_CONFIRMATION_SECRET: ${TOOLS_CONFIRMATION_SECRET:?set TOOLS_CONFIRMATION_SECRET}
+      OTEL_EXPORTER_OTLP_ENDPOINT: http://127.0.0.1:${OTLP_HOST_PORT:-4318}
+      STT_PROVIDER: groq
+      LLM_PROVIDER: groq
+      TTS_PROVIDER: piper
+      GROQ_API_KEY: ${GROQ_API_KEY:?set GROQ_API_KEY}
+      GROQ_LLM_MODEL: ${GROQ_LLM_MODEL:-openai/gpt-oss-120b}
+      GROQ_LLM_FALLBACK_MODEL: ${GROQ_LLM_FALLBACK_MODEL:-openai/gpt-oss-20b}
+      GROQ_STT_MODEL: ${GROQ_STT_MODEL:-whisper-large-v3}
+      WEBRTC_ICE_SERVERS: ${WEBRTC_ICE_SERVERS:-stun:stun.l.google.com:19302}
+      REALTIME_MAX_CALL_SEC: ${REALTIME_MAX_CALL_SEC:-600}
+      # Phone calls are "coming soon" in production: no Twilio credentials,
+      # so the service reports them as unavailable.
+      TWILIO_ACCOUNT_SID: ""
+      TWILIO_AUTH_TOKEN: ""
+      TWILIO_FROM_NUMBER: ""
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      mcp-tools: { condition: service_healthy }
+    mem_limit: 1536m
+    logging: *logging
+
+  worker:
+    image: ${IMAGE_REGISTRY:-ghcr.io/omkgupta1}/voiceops-worker:${IMAGE_TAG:-latest}
+    build: { context: .., dockerfile: services/worker/Dockerfile }
+    restart: unless-stopped
+    environment:
+      <<: *otel
+      DATABASE_URL: postgresql://${POSTGRES_USER:-voiceops}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-voiceops}
+      REDIS_URL: redis://redis:6379/0
+      QUEUE_NAMESPACE: ${QUEUE_NAMESPACE:-vo}
+      FLIGHT_API_BASE_URL: http://flight-mock:8002
+      METRICS_PORT: "9101"
+      WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-3}
+      DEMO_MODE: ${DEMO_MODE:-true}
+      DEMO_RESET_HOUR_IST: ${DEMO_RESET_HOUR_IST:-3}
+    networks: [internal]
+    depends_on:
+      postgres: { condition: service_healthy }
+      redis: { condition: service_healthy }
+      flight-mock: { condition: service_healthy }
+    mem_limit: 256m
+    logging: *logging
+
+  # ---------- Internal services ----------
+
+  flight-mock:
+    image: ${IMAGE_REGISTRY:-ghcr.io/omkgupta1}/voiceops-flight-mock:${IMAGE_TAG:-latest}
+    build: { context: ../services/flight-mock }
+    restart: unless-stopped
+    environment:
+      <<: *otel
+      DATABASE_URL: postgresql://${POSTGRES_USER:-voiceops}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-voiceops}
+      # Chaos is a local testing tool. Off, and unreachable from outside anyway.
+      CHAOS_ENABLED: "false"
+      FLIGHT_DATA_SOURCE: ${FLIGHT_DATA_SOURCE:-}
+      AIRLABS_API_KEY: ${AIRLABS_API_KEY:-}
+      AIRLABS_ROUTES: ${AIRLABS_ROUTES:-DEL-BOM,BOM-DEL,DEL-BLR,BLR-DEL,BOM-BLR,BLR-BOM,DEL-HYD,HYD-DEL,DEL-CCU,BOM-GOI}
+      AIRLABS_MONTHLY_BUDGET: ${AIRLABS_MONTHLY_BUDGET:-950}
+      AIRLABS_LOOKUP_DAILY_LIMIT: ${AIRLABS_LOOKUP_DAILY_LIMIT:-15}
+    networks: [internal]
+    depends_on:
+      postgres: { condition: service_healthy }
+    mem_limit: 256m
+    logging: *logging
+
+  mcp-tools:
+    image: ${IMAGE_REGISTRY:-ghcr.io/omkgupta1}/voiceops-mcp-tools:${IMAGE_TAG:-latest}
+    build: { context: ../services/mcp-tools }
+    restart: unless-stopped
+    environment:
+      <<: *otel
+      FLIGHT_API_BASE_URL: http://flight-mock:8002
+      MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?set MCP_AUTH_TOKEN}
+      TOOLS_CONFIRMATION_SECRET: ${TOOLS_CONFIRMATION_SECRET:?set TOOLS_CONFIRMATION_SECRET}
+      # DNS-rebinding protection: only the one Host header its one client sends.
+      MCP_ALLOWED_HOSTS: 127.0.0.1:${MCP_HOST_PORT:-8003}
+    ports:
+      - "127.0.0.1:${MCP_HOST_PORT:-8003}:8003"   # for `ai` on the host network
+    networks: [internal]
+    depends_on:
+      flight-mock: { condition: service_healthy }
+    mem_limit: 256m
+    logging: *logging
+
+  # ---------- Data ----------
+
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_USER: ${POSTGRES_USER:-voiceops}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}
+      POSTGRES_DB: ${POSTGRES_DB:-voiceops}
+    ports:
+      - "127.0.0.1:${PG_HOST_PORT:-5432}:5432"   # loopback only, for `ai`
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    networks: [internal]
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U $${POSTGRES_USER} -d $${POSTGRES_DB}"]
+      interval: 5s
+      timeout: 5s
+      retries: 10
+    mem_limit: 512m
+    logging: *logging
+
+  redis:
+    image: redis:7-alpine
+    restart: unless-stopped
+    # Append-only: queued jobs survive a restart.
+    command: ["redis-server", "--appendonly", "yes"]
+    ports:
+      - "127.0.0.1:${REDIS_HOST_PORT:-6379}:6379"   # loopback only, for `ai`
+    volumes:
+      - redis-data:/data
+    networks: [internal]
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+    mem_limit: 256m
+    logging: *logging
+
+  # ---------- Traces ----------
+  #
+  # Kept in production because the admin console's Traces page reads from
+  # Jaeger's query API. In memory and capped, so it holds recent traces only
+  # and can't grow without bound. Never published publicly.
+  jaeger:
+    image: jaegertracing/all-in-one:1.62.0
+    restart: unless-stopped
+    environment:
+      COLLECTOR_OTLP_ENABLED: "true"
+      MEMORY_MAX_TRACES: "20000"
+    ports:
+      - "127.0.0.1:${OTLP_HOST_PORT:-4318}:4318"   # OTLP, for `ai`
+    networks: [internal]
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://localhost:16686/"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+    mem_limit: 384m
+    logging: *logging
+
+  # ---------- One-off jobs ----------
+
+  setup:
+    image: ${IMAGE_REGISTRY:-ghcr.io/omkgupta1}/voiceops-setup:${IMAGE_TAG:-latest}
+    build: { context: .., dockerfile: deploy/setup.Dockerfile }
+    # Only runs when asked (`docker compose run --rm setup ...`), never on `up`.
+    profiles: [tools]
+    environment:
+      DATABASE_URL: postgresql://${POSTGRES_USER:-voiceops}:${POSTGRES_PASSWORD:?set POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-voiceops}
+      FLIGHT_API_BASE_URL: http://flight-mock:8002   # demo_reset.py restocks through it
+      RESET_ACTOR: deploy
+    networks: [internal]
+    depends_on:
+      postgres: { condition: service_healthy }
+    logging: *logging

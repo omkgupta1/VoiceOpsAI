@@ -41,9 +41,16 @@ export async function buildApp(): Promise<FastifyInstance> {
     },
     // Audio turns carry a recording; the default 1MB limit rejects them.
     bodyLimit: 25 * 1024 * 1024,
+    // request.ip from X-Forwarded-For only when a proxy we run sets it.
+    trustProxy: config.trustProxy,
   });
 
-  await app.register(cors, { origin: true, credentials: true });
+  if (config.corsOrigins) {
+    await app.register(cors, {
+      origin: config.corsOrigins === '*' ? true : config.corsOrigins.split(',').map((o) => o.trim()),
+      credentials: true,
+    });
+  }
   await registerAuth(app);
 
   /**
@@ -109,6 +116,20 @@ export async function buildApp(): Promise<FastifyInstance> {
     reply.header('content-type', registry.contentType);
     return registry.metrics();
   });
+
+  /**
+   * What the portals need to know before anyone signs in: whether this is the
+   * public demo (banner, reset button, locked accounts) and the usage limits.
+   * Public and cheap, so nothing in it may be secret.
+   */
+  app.get('/api/meta', async () => ({
+    demo_mode: config.demoMode,
+    demo_reset_hour_ist: config.demoResetHourIst,
+    limits: {
+      messages_per_hour: config.limits.turnsPerHour,
+      calls_per_hour: config.limits.callsPerHour,
+    },
+  }));
 
   app.get('/health', async () => {
     let database = 'up';

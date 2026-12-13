@@ -1,0 +1,17 @@
+# Deploys the latest green commit on main, if it isn't live yet.
+# Installed by `make server-timer`. Logs: journalctl -u voiceops-deploy
+[Unit]
+Description=VoiceOps: deploy the latest published commit on main
+Wants=network-online.target
+After=network-online.target docker.service
+Requires=docker.service
+
+[Service]
+Type=oneshot
+User=voiceops
+Group=voiceops
+# Creates /var/lib/voiceops, owned by the user above: the deployed/failed markers.
+StateDirectory=voiceops
+ExecStart=/opt/voiceops/deploy/server/pull-deploy.sh
+# A full pull + migrate + restart; a stuck one is killed, not left holding the lock.
+TimeoutStartSec=20min

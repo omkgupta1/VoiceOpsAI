@@ -14,6 +14,8 @@ rates a phone line forces) differ:
 
 from __future__ import annotations
 
+import asyncio
+
 from loguru import logger
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.pipeline.pipeline import Pipeline
@@ -27,6 +29,7 @@ from pipecat.transports.base_transport import BaseTransport
 from pipecat.workers.runner import WorkerRunner
 from voiceops_telemetry import metrics
 
+from app.config import settings
 from app.core import caller as callers
 from app.core import focus, persistence
 from app.providers.registry import get_stt, get_tts
@@ -44,6 +47,7 @@ async def run_call(
     caller: callers.Caller = callers.SYSTEM,
     focus_pnr: str | None = None,
     greeting: str | None = None,
+    max_call_sec: int | None = None,
 ) -> str:
     """
     Run one call until the caller hangs up. Returns the call id.
@@ -107,10 +111,20 @@ async def run_call(
     async def on_client_disconnected(transport, client):
         await runner.cancel()
 
+    # A hard ceiling on top of the idle timeout: a call that keeps talking
+    # still ends. Phone calls have their own (Twilio's) and pass it through.
+    async def _hang_up_at_limit() -> None:
+        await asyncio.sleep(max_call_sec or settings.realtime_max_call_sec)
+        logger.info(f"call {call_id}: reached the time limit, hanging up")
+        metrics.realtime_events_total.labels(channel, "time_limit").inc()
+        await runner.cancel()
+
+    limit = asyncio.create_task(_hang_up_at_limit())
     try:
         await runner.add_workers(worker)
         await runner.run()
     finally:
+        limit.cancel()
         await persistence.end_call(call_id=call_id)
         metrics.realtime_events_total.labels(channel, "disconnected").inc()
         logger.info(f"call {call_id}: {channel} ended")

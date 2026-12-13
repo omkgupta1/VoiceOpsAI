@@ -52,7 +52,10 @@ export class RealtimeCall {
       audio: { echoCancellation: true, noiseSuppression: true, autoGainControl: true },
     });
 
-    const pc = new RTCPeerConnection();
+    // STUN tells the browser its own public address, so it can offer the agent
+    // one it can actually reach once the agent runs on a cloud server rather
+    // than this machine. Harmless locally: it just adds one more candidate.
+    const pc = new RTCPeerConnection({ iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] });
     this.pc = pc;
 
     // The server reads the first transceiver as the caller's audio.

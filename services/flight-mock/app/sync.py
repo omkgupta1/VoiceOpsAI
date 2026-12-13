@@ -131,8 +131,14 @@ async def _housekeep(conn) -> dict[str, int]:
     }
 
 
-async def _add_bookings(conn) -> dict[str, Any]:
-    """Simulated bookings on real upcoming flights that do not have any yet."""
+async def _add_bookings(conn, *, departing_after: timedelta = _BOOKABLE_AFTER) -> dict[str, Any]:
+    """
+    Simulated bookings on real flights that do not have any yet.
+
+    By default only flights still far enough off to be cancelled or moved. The
+    demo reset passes a negative offset to rebook the last few days as well, so
+    the "past trips" tab isn't empty the morning after.
+    """
     customers = [
         row["id"]
         for row in await (await conn.execute("SELECT id FROM customers ORDER BY phone")).fetchall()
@@ -152,7 +158,7 @@ async def _add_bookings(conn) -> dict[str, Any]:
           AND f.status NOT IN ('CANCELLED', 'DIVERTED')
           AND NOT EXISTS (SELECT 1 FROM bookings b WHERE b.flight_id = f.id)
         """,
-        (_BOOKABLE_AFTER,),
+        (departing_after,),
     )
     created = 0
     for flight in await cur.fetchall():
@@ -252,6 +258,21 @@ async def run_sync() -> dict[str, Any]:
         "duration_ms": int((time.perf_counter() - started) * 1000),
         "usage": await airlabs.usage(),
     }
+
+
+async def restock(past_days: int = 14) -> dict[str, Any]:
+    """
+    Put the simulated bookings back after a demo reset deleted them.
+
+    Spends nothing: no AirLabs query, only the flights already stored. Bookings
+    are generated from each flight's own seed, so a restock recreates the same
+    bookings, PNRs included, that the syncs originally made. Flights that have
+    already flown get theirs marked COMPLETED by the same housekeeping a sync runs.
+    """
+    async with connection() as conn, conn.transaction():
+        bookings = await _add_bookings(conn, departing_after=-timedelta(days=past_days))
+        housekeeping = await _housekeep(conn)
+    return {**bookings, **housekeeping}
 
 
 async def lookup_flight(flight_number: str) -> bool:

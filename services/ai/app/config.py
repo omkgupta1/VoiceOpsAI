@@ -69,6 +69,18 @@ class Settings(BaseSettings):
     # The tool list is fetched at startup; the tool server may still be booting.
     mcp_startup_attempts: int = 10
 
+    # ---------- Browser calls (WebRTC) ----------
+    # STUN servers, comma-separated (e.g. "stun:stun.l.google.com:19302").
+    # Empty is right on a laptop, where the browser and this service share a
+    # network. On a cloud VM the machine only knows its private address (Azure
+    # maps the public IP 1:1 onto it), so without STUN it would offer the
+    # browser an address the browser can't reach, and calls would connect
+    # with no audio.
+    webrtc_ice_servers: str = ""
+    # Longest a browser call may run before the agent hangs up. Every visitor
+    # shares one Groq quota; a forgotten open tab shouldn't spend it all.
+    realtime_max_call_sec: int = 600
+
     # ---------- Phone calls (Twilio) ----------
     # All three set turns phone calls on. Put them in .env, never in code.
     twilio_account_sid: str = ""

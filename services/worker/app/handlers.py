@@ -16,7 +16,11 @@ re-running the same operation honours it rather than bypassing it.
 
 from __future__ import annotations
 
+import asyncio
+import json
+import os
 import re
+import sys
 from dataclasses import dataclass
 from typing import Any
 
@@ -165,10 +169,46 @@ async def sync_flights(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+async def reset_demo(payload: dict[str, Any]) -> dict[str, Any]:
+    """
+    Put the public demo back to its starting state (scripts/demo_reset.py).
+
+    Run as a child process rather than imported: the demo data comes from a
+    fixed random seed, and a fresh interpreter each time is what makes every
+    reset produce the same demo instead of a new shuffle per night. It also
+    keeps the script the single source of truth: what runs here is exactly what
+    `uv run scripts/demo_reset.py` runs by hand.
+    """
+    process = await asyncio.create_subprocess_exec(
+        sys.executable, settings.demo_reset_script,
+        stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+        env={**os.environ, "DATABASE_URL": settings.database_url,
+             "FLIGHT_API_BASE_URL": settings.flight_api_base_url,
+             "RESET_ACTOR": str(payload.get("requested_by") or "scheduler")},
+    )
+    try:
+        out, err = await asyncio.wait_for(process.communicate(), settings.demo_reset_timeout_sec)
+    except TimeoutError as exc:
+        process.kill()
+        raise JobFailure("demo reset did not finish in time", code="RESET_TIMEOUT",
+                         retryable_hint=True, service="worker") from exc
+    if process.returncode != 0:
+        raise JobFailure(
+            (err.decode(errors="replace").strip().splitlines() or ["demo reset failed"])[-1][:300],
+            code="RESET_FAILED", retryable_hint=True, service="worker",
+        )
+    lines = out.decode(errors="replace").strip().splitlines()
+    try:
+        return json.loads(lines[-1]) if lines else {}
+    except ValueError:
+        return {"output": lines[-1][:300]}
+
+
 HANDLERS = {
     "cancel_booking": cancel_booking,
     "reschedule_booking": reschedule_booking,
     "check_refund_status": check_refund_status,
     "scheduled_callback": scheduled_callback,
     "sync_flights": sync_flights,
+    "reset_demo": reset_demo,
 }

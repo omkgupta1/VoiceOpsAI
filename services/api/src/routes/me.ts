@@ -10,6 +10,7 @@ import type { FastifyInstance, FastifyReply } from 'fastify';
 import { z } from 'zod';
 import { requires, type TokenPayload } from '../auth/plugin.js';
 import { ROLE_PERMISSIONS } from '../auth/rbac.js';
+import { config } from '../config.js';
 import { audit } from '../lib/audit.js';
 import { query, queryOne } from '../lib/db.js';
 import { rejectIfNotUuid } from '../lib/ids.js';
@@ -39,6 +40,16 @@ function badRequest(reply: FastifyReply, message: string) {
   return reply.code(400).send({ error: { code: 'INVALID_BODY', message, retryable: false } });
 }
 
+/**
+ * On the public demo every login is shared by every visitor. Anything that
+ * would change the account for the next person (its password, the name staff
+ * see, the phone number on file) is refused; preferences stay editable, and the
+ * nightly reset puts those back too.
+ */
+function demoLocked(reply: FastifyReply, message: string) {
+  return reply.code(403).send({ error: { code: 'DEMO_ACCOUNT_LOCKED', message, retryable: false } });
+}
+
 async function profile(user: TokenPayload) {
   const row = await queryOne(
     `SELECT u.id, u.email, u.full_name, u.role, u.preferences, u.last_login_at, u.created_at,
@@ -62,6 +73,10 @@ export async function meRoutes(app: FastifyInstance): Promise<void> {
     const parsed = ProfileUpdate.safeParse(request.body);
     if (!parsed.success) return badRequest(reply, parsed.error.issues[0]?.message ?? 'Invalid');
     const { full_name, phone, preferences } = parsed.data;
+    if (config.demoMode && (full_name !== undefined || phone !== undefined)) {
+      return demoLocked(reply,
+        "Demo accounts are shared, so the name and phone can't be changed. Preferences still save.");
+    }
 
     if (phone !== undefined && !user.customerId) {
       return badRequest(reply, 'Only customers have a phone number on file');
@@ -96,6 +111,9 @@ export async function meRoutes(app: FastifyInstance): Promise<void> {
 
   app.post('/api/me/password', { preHandler: requires('profile:update') }, async (request, reply) => {
     const user = request.user as TokenPayload;
+    if (config.demoMode) {
+      return demoLocked(reply, "Demo accounts share one password, so it can't be changed here.");
+    }
     const parsed = PasswordChange.safeParse(request.body);
     if (!parsed.success) return badRequest(reply, parsed.error.issues[0]?.message ?? 'Invalid');
     const row = await queryOne<{ password_hash: string }>(

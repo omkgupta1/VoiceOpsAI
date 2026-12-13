@@ -206,6 +206,10 @@ export const api = {
   // ---------- Admins ----------
 
   overview: () => request<{ overview: Overview }>('/api/admin/overview'),
+  /** Public demo only: put the demo data back now (the nightly job, on demand). */
+  demoReset: () => request<{ job_id: string }>('/api/admin/demo/reset', { method: 'POST' }),
+  /** Public, no sign-in needed: is this the public demo, and its limits. */
+  meta: () => request<Meta>('/api/meta'),
   refunds: (status = '') => request<{ refunds: AdminRefund[] }>(`/api/refunds${qs({ status })}`),
   approveRefund: (id: string, note?: string) =>
     request(`/api/refunds/${id}/approve`, post(note ? { note } : {})),
@@ -475,6 +479,8 @@ export interface FocusPreview {
 
 export interface PhoneStatus {
   enabled: boolean;
+  /** Not set up on this deployment yet (the public demo): shown as "coming soon". */
+  coming_soon?: boolean;
   reason?: string;
   /** Masked, e.g. +91•••••1234. */
   numbers?: string[];
@@ -624,4 +630,10 @@ export interface TurnResponse {
   flow: { id: string; state: string };
   queued_jobs: { job_id: string; tool: string }[];
   audio?: { mime_type: string; base64: string; audio_ms: number } | null;
+}
+
+export interface Meta {
+  demo_mode: boolean;
+  demo_reset_hour_ist: number;
+  limits: { messages_per_hour: number; calls_per_hour: number };
 }

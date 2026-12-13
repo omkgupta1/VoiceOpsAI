@@ -9,6 +9,7 @@ import { motion } from 'motion/react';
 import { KeyRound, Mail, Palette, Phone, Plane, Save, Settings2, ShieldCheck, UserRound } from 'lucide-react';
 import { useEffect, useState } from 'react';
 import { api, tokens, type Preferences, type Profile } from '@/lib/api';
+import { useMeta } from '@/lib/meta';
 import { useLoad } from './data';
 import { useTheme, useToast, type ThemeChoice } from './providers';
 import { Avatar, Badge, Button, Card, ErrorNote, Field, Input, PageHeader, SectionTitle, Segmented, Select, Skeleton, Switch, when } from './ui';
@@ -62,6 +63,9 @@ export function ProfilePage() {
   const toast = useToast();
   const { setChoice } = useTheme();
   const { data, error } = useLoad(() => api.me(), []);
+  // On the public demo every login is shared: name, phone and password are
+  // locked (the API refuses them too), preferences still save.
+  const locked = Boolean(useMeta()?.demo_mode);
   const [profile, setProfile] = useState<Profile | null>(null);
   const [name, setName] = useState('');
   const [phone, setPhone] = useState('');
@@ -139,13 +143,18 @@ export function ProfilePage() {
               </div>
             </div>
             <div className="grid grid-cols-1 gap-4 sm:grid-cols-2">
-              <Field label="Full name"><Input value={name} onChange={(e) => setName(e.target.value)} icon={UserRound} /></Field>
+              <Field label="Full name"><Input value={name} onChange={(e) => setName(e.target.value)} icon={UserRound} disabled={locked} /></Field>
               {customer && (
                 <Field label="Phone number" hint="The agent recognises you by this number on a call.">
-                  <Input value={phone} onChange={(e) => setPhone(e.target.value)} icon={Phone} placeholder="+919876543210" inputMode="tel" />
+                  <Input value={phone} onChange={(e) => setPhone(e.target.value)} icon={Phone} placeholder="+919876543210" inputMode="tel" disabled={locked} />
                 </Field>
               )}
             </div>
+            {locked && (
+              <p className="mt-3 text-[12px] text-[var(--color-muted)]">
+                This is a shared demo account, so its name and phone can&apos;t be changed. Your travel preferences still save.
+              </p>
+            )}
           </Card>
 
           {customer && (
@@ -192,6 +201,12 @@ export function ProfilePage() {
           {customer && <MemberCard profile={profile} />}
           <Card delay={0.1} className="p-6">
             <SectionTitle title="Password" icon={KeyRound} />
+            {locked ? (
+              <p className="text-[13px] text-[var(--color-muted)]">
+                Demo accounts share one password (<span className="font-semibold text-[var(--color-ink)]">voiceops123</span>),
+                so it can&apos;t be changed here.
+              </p>
+            ) : (
             <div className="space-y-3">
               <Field label="Current password"><Input type="password" value={current} onChange={(e) => setCurrent(e.target.value)} autoComplete="current-password" /></Field>
               <Field label="New password" hint="At least 8 characters"><Input type="password" value={next} onChange={(e) => setNext(e.target.value)} autoComplete="new-password" /></Field>
@@ -199,6 +214,7 @@ export function ProfilePage() {
                 Change password
               </Button>
             </div>
+            )}
           </Card>
           <Card delay={0.15} className="p-6">
             <SectionTitle title="Account" icon={Settings2} />

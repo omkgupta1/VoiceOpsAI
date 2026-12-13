@@ -1,0 +1,26 @@
+# What `make server-sync` does NOT copy to the server.
+# Excluded files are also never deleted there, so the server's own deploy/.env
+# survives `--delete`; it's sent separately with `make server-env`.
+
+# Secrets: deploy/.env goes by `make server-env` only, never with the code
+.env
+.env.*
+*.pem
+*.key
+.claude/
+
+# Local state and caches
+.git/
+/models/
+/data/
+node_modules/
+.venv/
+.next/
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+*.egg-info/
+*.tsbuildinfo
+.DS_Store

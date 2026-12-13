@@ -1,0 +1,36 @@
+# One public origin. Caddy fetches and renews the HTTPS certificate itself
+# (Let's Encrypt), which matters beyond the padlock: browsers only allow the
+# microphone on HTTPS pages, so without it there are no voice calls at all.
+#
+# Same origin for the portals and the API: the browser calls /api/..., so there
+# is no CORS to configure and no second hostname to certify.
+
+{$DOMAIN} {
+	encode zstd gzip
+
+	handle /api/* {
+		reverse_proxy api:3000
+	}
+
+	handle {
+		reverse_proxy web:3001
+	}
+
+	header {
+		Strict-Transport-Security "max-age=31536000"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "strict-origin-when-cross-origin"
+		# The portals use the microphone (voice calls) and nothing else.
+		Permissions-Policy "microphone=(self), camera=(), geolocation=()"
+		-Server
+	}
+
+	log {
+		format json
+	}
+}
+
+www.{$DOMAIN} {
+	redir https://{$DOMAIN}{uri} permanent
+}

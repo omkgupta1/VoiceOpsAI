@@ -14,7 +14,8 @@ Demo accounts for the three portals, on top of whatever flights are loaded.
     something to show.
   * A handful of escalated conversations in the supervisors' queue.
 
-Safe to run again: logins are upserted, and the refund and ticket steps only
+Safe to run again: logins are upserted (and put back to their demo state:
+password, active, default preferences), and the refund and ticket steps only
 run for customers and queues that don't have any yet. Run after flights exist
 (`make seed`, or a real-flight sync), so there are bookings to hand out.
 
@@ -112,7 +113,8 @@ def logins(conn: psycopg.Connection, password_hash: str) -> int:
             """
             INSERT INTO users (email, password_hash, full_name, role)
             VALUES (%s, %s, %s, %s)
-            ON CONFLICT (email) DO UPDATE SET role = excluded.role, full_name = excluded.full_name
+            ON CONFLICT (email) DO UPDATE SET role = excluded.role, full_name = excluded.full_name,
+                password_hash = excluded.password_hash, is_active = true, preferences = '{}'
             """,
             (email, password_hash, name, role),
         )
@@ -124,7 +126,9 @@ def logins(conn: psycopg.Connection, password_hash: str) -> int:
             INSERT INTO users (email, password_hash, full_name, role, customer_id)
             VALUES (%s, %s, %s, 'USER', %s)
             ON CONFLICT (email) DO UPDATE SET customer_id = excluded.customer_id,
-                                              role = 'USER'
+                                              role = 'USER', full_name = excluded.full_name,
+                                              password_hash = excluded.password_hash,
+                                              is_active = true, preferences = '{}'
             """,
             (email, password_hash, name, customer_id),
         )

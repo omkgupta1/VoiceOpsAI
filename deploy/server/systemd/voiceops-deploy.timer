@@ -1,0 +1,15 @@
+# Every 5 minutes, look for a new commit to deploy. A oneshot service never
+# overlaps itself; deploy.sh's lock also keeps a manual deploy out of the way.
+[Unit]
+Description=VoiceOps: check for a new release every 5 minutes
+
+[Timer]
+# OnUnitInactiveSec counts from the service's last run, so on a fresh install
+# (never run) it has nothing to count from: OnActiveSec starts the cycle.
+OnActiveSec=1min
+OnBootSec=2min
+OnUnitInactiveSec=5min
+RandomizedDelaySec=20s
+
+[Install]
+WantedBy=timers.target

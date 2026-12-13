@@ -11,8 +11,9 @@
  * risk corrupting the audio in the round trip, for no gain: this layer has no
  * business looking inside the recording.
  */
-import type { FastifyInstance, FastifyRequest } from 'fastify';
+import type { FastifyInstance, FastifyReply, FastifyRequest } from 'fastify';
 import { config } from '../config.js';
+import { limited } from '../lib/limits.js';
 import { requires, type TokenPayload } from '../auth/plugin.js';
 
 const AI = config.aiServiceUrl.replace(/\/$/, '');
@@ -97,7 +98,13 @@ export async function voiceRoutes(app: FastifyInstance): Promise<void> {
     (_request, body, done) => done(null, body),
   );
 
+  // Chat and audio turns share one budget: both are a model call (or several)
+  // on the shared Groq key.
+  const turnLimit = (request: FastifyRequest, reply: FastifyReply) => limited(
+    reply, `turns:${(request.user as TokenPayload).sub}`, config.limits.turnsPerHour, 3600, 'messages');
+
   app.post('/api/voice/turn', { preHandler: requires('voice:use') }, async (request, reply) => {
+    if (await turnLimit(request, reply)) return reply;
     const { status, body } = await forward(request, '/v1/turn', {
       body: JSON.stringify(request.body ?? {}),
       contentType: 'application/json',
@@ -116,6 +123,7 @@ export async function voiceRoutes(app: FastifyInstance): Promise<void> {
         },
       });
     }
+    if (await turnLimit(request, reply)) return reply;
     const { status, body } = await forward(request, '/v1/turn/audio', {
       body: request.body as Buffer,
       contentType,
@@ -130,6 +138,11 @@ export async function voiceRoutes(app: FastifyInstance): Promise<void> {
     const offer = (request.body ?? {}) as { pc_id?: string };
     if (offer.pc_id && realtimeOwners.get(offer.pc_id) !== user.sub) {
       return forbidden(reply);
+    }
+    // A new call, not a renegotiation of one already running.
+    if (!offer.pc_id
+        && await limited(reply, `calls:${user.sub}`, config.limits.callsPerHour, 3600, 'voice calls')) {
+      return reply;
     }
     const { status, body } = await forward(request, '/v1/realtime/offer', {
       body: JSON.stringify(offer),

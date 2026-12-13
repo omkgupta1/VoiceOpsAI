@@ -2974,3 +2974,472 @@ done, and will hang up or escalate). Write the rule against the property you
 actually want ("heard it, then agreed"), not against a proxy ("no tool ran")
 that happened to match it in the first incident. And keep per-turn tool logs:
 the bug was obvious within one query.
+
+## 2026-12-13: Deployment, phase 0 (accounts, secrets, choosing the server)
+
+**What we did:** planned the public deployment on **voice-ops.live** (registered
+free at Name.com through the GitHub Student Pack) and set up every account
+before writing any deployment code.
+
+- **Picked from the Student Pack:**
+  - **Azure for Students** ($100, no card) for the server;
+  - **Name.com** for the domain;
+  - **New Relic** (free while a student) for traces and metrics;
+  - **Sentry** for errors;
+  - **1Password** for production secrets.
+- **Rejected from the pack:**
+  - **Heroku:** no UDP, and browser voice calls are WebRTC, whose audio travels over UDP straight to the AI service. It also doesn't fit a 9-container compose stack.
+  - **Namecheap SSL:** Caddy gets Let's Encrypt certificates automatically.
+  - **Clerk / MongoDB / Appwrite:** we already have our own auth and Postgres.
+- **Production secrets:** four new 64-hex values (`openssl rand -hex 32`), never
+  the local ones: JWT, tool-server bearer, confirmation-token key, Postgres
+  password (hex so it's URL-safe inside `DATABASE_URL`). Kept in a 1Password
+  vault, never in the repo (which is **public**) or in chat.
+- **SSH:** a dedicated ed25519 key for the server, passphrase in macOS
+  Keychain. GitHub Actions gets its own key later, so either can be revoked alone.
+- **Groq:** a separate `voiceops-prod` key, so abuse of the live site can be cut
+  off without breaking local development.
+- **Sentry:** three projects (web/Next.js, api/Fastify, ai/FastAPI). Only "Error
+  monitoring" ticked: tracing stays in OpenTelemetry → New Relic, so there's
+  one tracing system and no wasted quota.
+
+**What we faced:**
+1. **Portal sign-in error** ("account does not exist in tenant 'Microsoft
+   Services'"): the Microsoft account had no Azure directory yet. Fix: finish
+   the Azure for Students sign-up first (private window, same account), then
+   open the portal.
+2. **Student subscriptions are region-locked.** A policy assignment
+   ("Allowed resource deployment regions") allowed only 5 regions:
+   indiasouthcentral (Hyderabad), uaenorth, malaysiawest, indonesiacentral and
+   eastasia. Found with
+   `az policy assignment list --query "[].parameters.listOfAllowedLocations.value"`.
+3. **`az vm list-skus` returned nothing at first.** That looked like "no VMs in
+   Hyderabad", but it was the new subscription's `Microsoft.Compute` resource
+   provider not being registered yet. Fix: `az provider register --namespace
+   Microsoft.Compute --wait`; after that the full B-series list appeared, all
+   unrestricted.
+
+**Decision:** **Standard_B2als_v2** (2 AMD vCPUs, 4 GB) in **Hyderabad**:
+- the closest region to Indian callers, so the lowest voice latency;
+- the cheapest 4 GB size (~$33/month with disk and IP, so the credit lasts about 3 months);
+- burstable, which suits a mostly idle demo;
+- x86, so we build amd64 images only.
+
+The free-tier B2ats_v2 has 1 GB, too little for Piper plus Next.js.
+
+**Product decisions:**
+- The phone-call button stays visible in production but is disabled with
+  "Coming soon", because the Twilio trial blocks real calls.
+- Observability is New Relic (OTLP) plus Sentry, rather than running
+  Jaeger, Prometheus and Grafana on a 4 GB box (~1 GB of RAM saved).
+
+**Interview angle:** "Why not Heroku?": the transport decides the platform.
+WebRTC media is UDP and peer-to-peer, so it needs a host with open UDP
+ports, which rules out HTTP-only platforms regardless of price. And an empty
+API result isn't the same as "not available": check that the resource
+provider is registered before concluding a region can't host you.
+
+## 2026-12-13: Deployment, phase 1 (containerising everything)
+
+**What we did:** gave every service a production image and wrote the stack
+the server will run (`deploy/compose.yml` + `deploy/Caddyfile`), then ran that
+exact stack on the Mac, next to the dev stack, and tested it the way a visitor
+would. Full write-up in `docs/deploy.md`.
+
+- **New Dockerfiles:** `ai`, `worker`, `api`, `web`, plus `deploy/setup.Dockerfile`
+  for one-off DB jobs. `flight-mock` and `mcp-tools` already had theirs.
+  - **ai:** Python 3.12 slim, `uv sync --frozen --no-dev` from the lockfile.
+    Piper 1.8.0 lives in its own tool venv, so its onnxruntime pin can't fight
+    pipecat's. The voice is downloaded from a **tagged** Hugging Face release
+    with `ADD --checksum=sha256:…`. No Whisper or Ollama, because STT and the
+    LLM are Groq.
+  - **api:** a multi-stage build (tsc, then `npm prune --omit=dev`) on node:22-slim.
+  - **web:** Next `output: 'standalone'`, built with an empty
+    `NEXT_PUBLIC_API_URL`, so the browser calls `/api/...` on the same origin.
+  - All run as **non-root** and have **healthchecks**. The root `.dockerignore`
+    keeps `.env`, keys, models, `node_modules` and `.git` out of images (they
+    get pushed to a registry).
+- **Compose:**
+  - Caddy is the only thing on public ports.
+  - Postgres, Redis, the tool server and Jaeger publish **loopback-only** ports.
+  - Every container has a memory cap and rotated logs.
+  - Migrations are a separate `setup` job (profile `tools`), run before `up`.
+- **Caddy:** automatic Let's Encrypt; `/api/*` → api, everything else → web;
+  HSTS, nosniff, `X-Frame-Options: DENY`, `Permissions-Policy:
+  microphone=(self)`; `www` → apex.
+- **Makefile:** `prod-build`, `prod-up`, `prod-ps`, `prod-logs`, `prod-down` with
+  `PROD_ENV=…`, under its own compose project name, so it runs beside dev.
+
+**Design decisions (Om chose):**
+1. **The AI container uses host networking.** WebRTC audio is UDP on per-call
+   ports. So `ai` reaches its dependencies on `127.0.0.1` and **binds to
+   172.30.0.1**, the gateway of a fixed-subnet compose network. The API
+   container can reach that address; the internet can't, even if the cloud
+   firewall were wrong.
+2. **Migrations run as a separate step before the apps start**, never on
+   startup: no race between services, and a failed migration stops the deploy
+   while the old version keeps serving.
+
+**What we faced and fixed:**
+1. **No audio on a cloud VM (caught by reading, before it happened).** The
+   server-side WebRTC had no ICE servers. An Azure VM only knows its private
+   10.x address (the public IP is 1:1 NAT), so it would offer the browser an
+   unreachable address: the call "connects" and nobody hears anything. Added
+   `WEBRTC_ICE_SERVERS` (empty locally, Google STUN in production), passed
+   to pipecat's `SmallWebRTCRequestHandler(ice_servers=…)`, plus STUN on the
+   browser's `RTCPeerConnection`.
+2. **The admin Traces page depends on Jaeger.** The plan was to swap Jaeger
+   for New Relic, but `GET /api/admin/traces` reads Jaeger's query API. Jaeger
+   stays in production (in memory, `MEMORY_MAX_TRACES=20000`, 384 MB cap). New
+   Relic gets added alongside it in phase 5, not instead of it.
+3. **The AI wouldn't start: "Invalid Host header: 127.0.0.1:18003".** That's the
+   MCP SDK's DNS-rebinding protection: the test used a non-default port, which
+   wasn't in the tool server's allow-list. Set `MCP_ALLOWED_HOSTS` in compose
+   from the same variable as the port, so they can't disagree.
+4. **The agent would have been silent in production.** Piper failed with
+   `PermissionError` on the voice file. `ADD <url>` saves downloads as
+   **0600 root**, and the service runs as uid 10001. `--chmod=644` fixed the
+   files, but the **directories** ADD creates were still root-only. Fixed with
+   `RUN chmod -R a+rX /models`. Found only because we ran Piper *inside* the
+   container as the app user, not just checked that the image built.
+5. **zsh doesn't word-split variables:** `DC="docker compose …"; $DC up` ran a
+   "command" named the whole string. Used a shell function instead.
+
+**Verified (on the production images, through Caddy over HTTPS):**
+- The images build in ~46 s (ai is the largest at ~1.4 GB, pipecat's deps).
+- Setup job: 8 migrations, 63,873 routes, seed and demo logins.
+- All 10 containers healthy; idle memory **~720 MB in total**.
+- Login → trips → an agent chat turn (Groq 120b). A tool turn
+  (`check_airport_weather` through MCP) worked.
+- **A spoken turn end to end:** a Piper-generated question → Groq STT 442 ms →
+  agent + tool → Piper reply 767 ms, 3.3 s total.
+- A headless Chrome pass over **26 portal pages** for all three roles: no page
+  errors, no failed API calls, role redirects correct.
+- No `localhost:3000` anywhere in the web bundle. Security headers present.
+- `make lint` clean, `make test` 8/8.
+
+**Not verifiable locally:** a browser WebRTC call. On Docker Desktop the
+containers live in a VM whose UDP ports the Mac's browser can't reach. It gets
+verified on the real server in phase 6.
+
+**Interview angles:**
+- "It builds" isn't "it works": run the risky path *inside* the container, as
+  the runtime user.
+- Host networking is a deliberate trade (UDP ranges) with compensating
+  controls (loopback-only ports, binding to the bridge gateway).
+- Read your own features' dependencies before removing infrastructure: the
+  Traces page silently depended on Jaeger.
+
+## 2026-12-13: Deployment, phase 2 (making it safe to be a public demo)
+
+**The problem:** voice-ops.live will be public, with demo logins printed on the
+landing page. Anyone can log in as anyone. Without guard rails:
+- one visitor can change the admin password and lock everyone out;
+- a script can burn the whole Groq quota;
+- a week of visitors cancelling and refunding leaves nothing to demo.
+
+**Om chose:** protect the demo accounts; reset nightly **and** give admins a
+reset button; "relaxed" limits (100 messages an hour, 15 calls an hour,
+10-minute calls, 10 logins a minute per IP); keep the phone button but mark it
+"coming soon".
+
+**What we built (all behind `DEMO_MODE`, on by default in production compose):**
+- **Locked accounts:** password, name, phone, role and active-flag changes
+  return `403 DEMO_ACCOUNT_LOCKED`. Preferences still save. The profile page
+  disables those fields and says why.
+- **Nightly reset:**
+  - The worker's scheduler enqueues `reset_demo` during the reset hour (IST).
+    The idempotency key `reset_demo:<date>` means once a day, even though the
+    scheduler ticks every minute.
+  - The job runs `scripts/demo_reset.py`, which wipes tickets, calls and
+    bookings, has flight-mock **restock** bookings on the flights it already
+    has, re-runs the demo-account steps, and writes an audit row.
+- **Reset button** on the admin overview: `POST /api/admin/demo/reset`, with a
+  10-minute global cooldown (`SET NX EX 600` in Redis) and audit rows for both
+  the request and the run.
+- **Usage limits** in `lib/limits.ts`: Redis fixed-window counters
+  (`INCR` + `EXPIRE` in one `MULTI`) on agent turns, call starts and logins.
+  - Over the limit: `429` with `Retry-After` and a human message ("You've
+    reached the demo limit of 100 messages an hour…").
+  - **Fails open** if Redis is down.
+- **Call length cap:** the call pipeline hangs up after `REALTIME_MAX_CALL_SEC`
+  (10 min) and records `time_limit` as the end reason.
+- **`GET /api/meta`** (public) tells the UI it's a demo, the reset time and the
+  limits. The header shows "Public demo · resets nightly at 3:00 IST".
+- **Phone tab "Soon":** without Twilio credentials the status endpoint returns
+  `coming_soon: true`. The tab reads "Phone · SOON" and suggests the browser
+  call or chat.
+- **Production guards:** the API refuses to start with `ENV=production` and the
+  dev JWT secret; CORS is off in production (same origin); `trustProxy` is on, so
+  the per-IP login limit sees the visitor's IP, not Caddy's.
+
+**What we faced and fixed:**
+1. **The obvious reset (re-run `seed.py`) would have destroyed the real
+   flights.** `seed.py` truncates the flights table and loads 20 made-up
+   flights. Production uses real AirLabs schedules, and refetching them each
+   night would cost API quota. Instead, flight-mock got
+   `POST /admin/flights/restock`, which reuses its existing booking generator
+   on the flights already stored. The generator's "departing after" cut-off
+   became a parameter, so the reset also fills the **past 14 days**: the demo
+   needs completed trips, not only future ones.
+2. **The demo-account script didn't undo what visitors do.** Its `ON CONFLICT`
+   only refreshed the role. It now also resets `password_hash`, `is_active`,
+   `preferences` and names, so a reset really means back to the start.
+3. **Rate limits broke our own test suite.** The integration tests log in
+   dozens of times, and the 11th login got 429. Limits now default to **0
+   (off)**; only production compose sets them. The limits got their own
+   integration test (4 cases) against real Redis.
+4. **The "Soon" badge wrapped the tab bar onto two lines** on the support page
+   ("Call my phone" + badge was too wide). Found in a screenshot: the label
+   becomes just "Phone" when the badge is shown.
+5. **The same demo every night:** the reset runs as a **subprocess**, so the
+   demo script's fixed random seed applies afresh each time. Run in-process,
+   the worker's RNG state would carry over and every night would be different.
+6. **A false alarm:** saving preferences returned 400 in my test, which was
+   my input (`AISLE`; the enum is lowercase), not a bug.
+
+**Verified (on the production images, under the local prodtest stack):**
+- The scheduler enqueued and ran the reset (277 ms), and it was audited as
+  "by scheduler".
+- Admin reset → 202, a second click → 429 "reset again in 10 minutes".
+  A customer calling the reset endpoint → 403.
+- Login: 10 bad attempts, then 429 with the message. Message limit (set to 2
+  for the test): the 3rd turn → 429.
+- Password change, rename and deactivating a user → 403
+  `DEMO_ACCOUNT_LOCKED`. Preferences → 200.
+- Screenshots: the reset modal, the phone tab on one row, the locked profile,
+  and mobile width 390 with no overflow and no page errors.
+- `make lint` clean. `make test`: 7 of 8 suites pass. The failure is
+  `refund decisions > can only be made once`, which needs a pending refund in
+  the **dev** database. Every run approves one, and today's runs used them all
+  up (8 approvals by the test; 0 pending left). It's test-data consumption, not
+  a regression. `make demo` does **not** bring them back: it only tops up
+  refunds a customer is missing, and every customer already has theirs. A full
+  demo reset would, at the cost of wiping dev bookings.
+
+**Interview angles:**
+- Threat-model the demo itself: shared credentials make account changes and
+  cost the real attack surface, not SQL injection.
+- Look at what a "reset" script actually does before reusing it (`seed.py` would
+  have wiped the real data).
+- Make limits configurable with "off" as the default, so dev, tests and
+  production share code but not policy.
+- Fail open vs fail closed is a product decision: for a demo, availability
+  beats strict limits.
+- A test that consumes shared data will fail eventually: it should create its
+  own fixture.
+
+## 2026-12-13: Deployment, phase 3 (the server), part 1: scripts, rehearsed locally
+
+**Om chose:**
+- Build the images **on the server** for the first deploy (native amd64, no
+  registry, nothing has to be committed first). GHCR comes in phase 4.
+- Install the Azure CLI on the Mac and run the commands from here.
+- SSH **only from Om's IP**. Phase 4 deploys will be pull-based, so GitHub
+  never needs SSH.
+
+**What we built:**
+- `deploy/azure/create-vm.sh`: resource group, firewall (NSG), static IP and
+  an Ubuntu 24.04 `Standard_B2als_v2` VM in Hyderabad.
+  - It checks that the Azure for Students subscription is the active one.
+  - Each step is "create or update", so re-running it is the way to change the
+    SSH IP.
+  - Boot diagnostics are on, so the serial console works if SSH breaks.
+- `deploy/server/bootstrap.sh`, piped over SSH once: Docker from Docker's apt
+  repo (`live-restore`), 2 GB swap for builds on 4 GB of RAM, SSH keys-only
+  with no root login, and unattended security updates.
+- `deploy/server/deploy.sh`: build while the old containers keep serving →
+  migrate → `up --wait` → prune. A failed build or migration leaves the old
+  version running.
+- `deploy/server/first-run.sh`: reference data → seed → one AirLabs sync →
+  the same demo reset that runs nightly. It refuses to run on a database that
+  already has customers.
+- `make server-bootstrap / server-env / server-sync / server-deploy /
+  server-first-run / server-ps / server-logs`. The code copy uses rsync with
+  `deploy/rsync-exclude.txt` (about 4 MB). The secrets file goes separately
+  (`--chmod=F600`) and `--delete` never removes it.
+
+**What we faced and fixed (all before touching a real server):**
+1. **The voice-call UDP ports can't be narrowed.** aiortc (under pipecat)
+   binds port 0, a random one from Linux's ephemeral range, with no setting for
+   a range. So the firewall opens UDP 32768–60999 and documents why. Nothing
+   else listens on UDP there; TCP stays closed.
+2. **The `.dockerignore` had a hole.** In `.dockerignore`, unlike `.gitignore`,
+   a bare `.env` matches only the repo root. Once images are built on the
+   server, `deploy/.env` (every production secret) would have been sent to the
+   builder. No Dockerfile copies it, so it wouldn't have reached an image, but
+   one careless `COPY . .` would have pushed it to a registry. Added
+   `**/.env` and `**/.env.*` (and the same for the web/api contexts). Proved
+   with a throwaway build that lists what got in.
+3. **The first-run order would have lost the real flights.** The worker syncs
+   AirLabs as soon as it starts, which is before first-run. `seed.py`
+   truncates `flights`, and the sync's idempotency key blocks a retry for 8
+   hours, so the site would have gone live with only invented flights.
+   First-run now triggers one sync itself, after seeding.
+4. **A name clash with the dev stack.** The local dev compose project is also
+   called `voiceops`, so rehearsing the server script on the Mac would have
+   replaced the dev containers. The scripts take `PROJECT`/`ENV_FILE`
+   overrides, and the rehearsal used `voiceops-prodtest`.
+
+**Verified locally (rehearsal on the production images):**
+- `deploy.sh`: all 10 containers healthy and the prune step ran.
+- `first-run.sh`:
+  - reference data loaded: 63,873 routes;
+  - seed loaded 12 customers;
+  - with no AirLabs key it stopped with "no real flights: check
+    AIRLABS_API_KEY";
+  - a second run refused ("already has 12 customers").
+- The rsync dry run had no `.env`, keys, `.git`, models or `node_modules`.
+
+**Interview angles:**
+- Same file name, different matching rules: `.gitignore` and `.dockerignore`
+  look alike but anchor patterns differently. Test the boundary rather than
+  trusting it.
+- One-off data scripts interact with background jobs. Think about what is
+  already running when they execute.
+- Rehearse deploy scripts against a disposable copy, with names that can't
+  collide with anything real.
+
+## 2026-12-14: Deployment, phase 3, part 2: voice-ops.live is live
+
+**What we did:**
+- **The server:** Om ran `az login`, and `create-vm.sh` created it in one go.
+  Azure registered the `Microsoft.Network` provider on the fly.
+- **Bootstrap:** piped over SSH. Ubuntu 24.04 x86_64, 2 vCPU, 3.8 GB RAM +
+  2 GB swap, 57 GB free, Docker 29.
+- **Images:** built on the server in **3 min 38 s**, while Om set up DNS and
+  the secrets file. Compose needs its required variables just to parse, so the
+  build used `build-only` placeholders; no compose `args:` means nothing from
+  the env reaches an image.
+- **DNS:** Name.com had **no records** (the parking IP is what Name.com serves
+  for an empty zone). Om added `A @` and `A www` → the static IP, TTL 300.
+- **Secrets:** Om filled `deploy/.env` from 1Password. I checked it through
+  `docker compose config` and printed only booleans ("Groq key set: True"),
+  never values.
+- **Deploy:** all 10 containers healthy. Caddy got **Let's Encrypt
+  certificates** for the apex and `www` through the TLS-ALPN challenge on the
+  first try.
+- **First run:**
+  - reference data (63,873 routes) and seed;
+  - **156 real flights** from AirLabs across 10 routes (20 of 950 monthly
+    queries used: the boot sync plus first-run's, as designed);
+  - the demo reset: 12 customers, 96 trips, 15 refunds, 5 tickets.
+
+**What we faced and fixed:**
+1. **macOS's rsync has no `--chmod=F600`** (it's Apple's openrsync, not GNU
+   rsync). `make server-env` now streams the file:
+   `ssh … 'umask 077 && cat > …/deploy/.env' < deploy/.env`. It's mode 600
+   from the moment it exists, with no window where it's world-readable.
+2. **"The site is broken" was actually the network.** From the Mac, HTTPS
+   failed and plain HTTP returned 403. The certificate presented was signed by
+   **"FortiGate CA"**: the network Om is on intercepts TLS. The server's logs
+   said "certificate obtained successfully", and testing *from the server* gave
+   a Let's Encrypt cert and 200. Lesson: check the certificate issuer before
+   debugging your own server, and test from more than one vantage point.
+3. **`x-powered-by: Next.js`** was leaking the framework. Set
+   `poweredByHeader: false`. That also served as the **second-deploy test**:
+   1 min 28 s, only `web` was recreated, and data was untouched (96 bookings
+   before and after).
+
+**Verified on the live site:**
+- HTTPS 200; `www` → 301 to the apex; `http` → 308 to `https`.
+- HSTS, `X-Frame-Options: DENY`, nosniff, Referrer-Policy and
+  Permissions-Policy (microphone only for the site itself) are all present.
+- `/api/meta` shows demo mode with 100 messages and 15 calls an hour.
+- Staff and customer logins work. A customer sees 13 trips. An agent chat turn
+  called `check_airport_weather` through MCP and answered.
+- The flight service's admin/chaos endpoints are not reachable from outside
+  (404).
+- **Listening sockets:** public is only 22, 80 and 443 (plus 443/udp for
+  HTTP/3). Postgres, Redis, MCP and OTLP are on 127.0.0.1; the AI service is on
+  172.30.0.1 only.
+- **Memory:** about 830 MB used by the whole stack (the AI service is the
+  largest at ~334 MB), and 2.5 GB available.
+
+**Still to verify (needs a real browser outside Om's network):** a WebRTC voice
+call. Om's network intercepts TLS, so the test is from a phone on mobile data.
+
+**Interview angles:**
+- When something fails, find out *whose* failure it is first: a corporate TLS
+  proxy looks exactly like a broken certificate.
+- Test the redeploy, not just the first deploy: that's the path you'll run a
+  hundred times.
+- Validate secrets without seeing them: assert properties (set, long enough,
+  right domain), never print values.
+
+## 2026-12-14: Deployment, phase 4: automatic deploys (push to main → live)
+
+**Om chose:** every push to `main` that passes CI goes live; the server
+**pulls** (a timer every 5 minutes); images on GHCR are **public**.
+
+**What we built:**
+- **CI `publish` job:** a 7-image matrix, `needs:` all four existing jobs, and
+  only on pushes to `main`.
+  - Builds `linux/amd64` with buildx and per-image GHA cache scopes.
+  - Pushes `sha-<commit>` and `main` tags with the
+    `org.opencontainers.image.source` label, using the built-in
+    `GITHUB_TOKEN` with `packages: write`, so no stored secret.
+- **`deploy/server/pull-deploy.sh`**, run by a systemd timer as the app user:
+  - finds main's commit with `git ls-remote` (public repo);
+  - skips if that commit is live or failed;
+  - waits until `docker manifest inspect` finds **all 7** images for it;
+  - `git checkout`s that commit and runs `deploy.sh pull`;
+  - records the result in `/var/lib/voiceops/{deployed,failed}`
+    (`StateDirectory=` creates the directory).
+
+  It also takes a commit argument, which is how you roll back.
+- **`deploy.sh` gained modes** (`build` for manual, `pull` for automatic), a
+  **`flock`** so the timer and a manual deploy can't interleave, and image
+  pruning (unused images older than 3 days; rollbacks re-pull from GHCR).
+- `make server-timer` and `make server-releases`.
+
+**Design points worth explaining:**
+1. **Pull, not push.** A push deploy needs SSH open to GitHub's huge IP
+   ranges plus a private key stored in GitHub. With pull, the server needs
+   nothing from GitHub except public reads, and port 22 stays limited to one IP.
+2. **"All images exist" is the green light.** CI only publishes after every
+   check passes, so the server doesn't need to query the CI API. It also waits
+   for all 7 images: one service on the new version and six on the old would
+   be a mixed deploy.
+3. **Config and images from the same commit.** The server checks out the
+   exact commit whose images it deploys, so a compose change and the code that
+   needs it always land together.
+4. **Don't retry a broken commit forever.** A failed deploy is recorded and
+   skipped; otherwise a bad migration would run every 5 minutes.
+5. **The script can replace itself safely.** `git checkout` overwrites
+   `pull-deploy.sh` while bash is running it, and bash reads scripts
+   incrementally. Wrapping the body in `main()` and calling it on the last line
+   makes bash parse the whole thing first.
+
+**What we faced and fixed:**
+1. **A timer that would never have fired.** `OnUnitInactiveSec=5min` counts
+   from the service's last run. On a fresh install there's no last run, so
+   after enabling, `list-timers` showed no next run. It would only have started
+   after a reboot (`OnBootSec`). Added `OnActiveSec=1min`.
+2. **A command the safety checker couldn't parse:** nested heredocs and
+   quoting in one shell command. Rewrote it as separate file writes, so each
+   step is easier to read anyway.
+
+**Verified on the real server:**
+- **Pull mode, end to end:** a temporary loopback registry served the current
+  images. `deploy.sh pull` pulled, migrated and replaced the 6 app containers
+  in **37 s**; Postgres, Redis, Caddy and Jaeger were untouched and the site
+  stayed at 200. Then everything went back to the normal images and the
+  registry was removed.
+- **Lock:** a second deploy during a held lock → "another deploy is running".
+- **Guard:** pull mode without `IMAGE_TAG` refuses.
+- **Timer run against the real GHCR:** "main is at f098b71; waiting for CI to
+  publish its images", which is correct, since that commit predates this work.
+- **actionlint** passes on the workflow.
+- **Secret scan** of the 54 files to be committed: no keys, tokens or `.env`
+  files. The only hits were SHA-256 checksums in `uv.lock` and the Dockerfile.
+
+**Can't be verified until Om pushes:** the real publish job, and making the 7
+GHCR packages public (GitHub creates them private).
+
+**Interview angles:**
+- Pull-based CD (GitOps-style) vs push-based: attack surface, credentials,
+  firewall.
+- Atomic releases: a release is a commit (config + images), not "latest".
+- Test the failure paths (lock, guard, failed-commit memory) as well as the
+  happy path.

@@ -9,11 +9,12 @@
  * the address bar gets bounced here *and* 403s from every endpoint it calls.
  */
 import { AnimatePresence, motion } from 'motion/react';
-import { ChevronDown, LogOut, Menu, Plane, UserRound, X, type LucideIcon } from 'lucide-react';
+import { ChevronDown, FlaskConical, LogOut, Menu, Plane, UserRound, X, type LucideIcon } from 'lucide-react';
 import Link from 'next/link';
 import { usePathname, useRouter } from 'next/navigation';
 import { useEffect, useRef, useState, type ReactNode } from 'react';
 import { HOME, tokens, type Role, type User } from '@/lib/api';
+import { resetTime, useMeta } from '@/lib/meta';
 import { Avatar, Badge, ThemeToggle } from './ui';
 
 export interface NavItem {
@@ -223,6 +224,7 @@ export function AppShell({ role, groups, children }: {
   role: Role; groups: NavGroup[]; children: ReactNode;
 }) {
   const user = useSession(role);
+  const meta = useMeta();
   const router = useRouter();
   const pathname = usePathname();
   const [mobile, setMobile] = useState(false);
@@ -303,6 +305,17 @@ export function AppShell({ role, groups, children }: {
           {portal.name} · all systems normal
         </div>
         <div className="ml-auto flex items-center gap-1">
+          {meta?.demo_mode && (
+            <span
+              className="mr-1 flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-semibold"
+              style={{ borderColor: 'rgb(var(--accent-rgb) / 0.25)', background: 'rgb(var(--accent-rgb) / 0.08)' }}
+              title={`Every login here is shared. Data resets every night at ${resetTime(meta)}.`}
+            >
+              <FlaskConical size={12} className="text-[var(--color-accent)]" />
+              <span>Public demo</span>
+              <span className="hidden text-[var(--color-muted)] sm:inline">· resets nightly at {resetTime(meta)}</span>
+            </span>
+          )}
           <ThemeToggle />
           <UserMenu user={user} profileHref={`${base}/profile`} />
         </div>

@@ -49,5 +49,16 @@ class Settings(BaseSettings):
     # slower than a booking call, but it must still finish inside the lease.
     flight_sync_timeout_sec: float = 45.0
 
+    # ---------- Public demo ----------
+    # On the live site: reset the demo data every night at demo_reset_hour_ist
+    # (see scripts/demo_reset.py). Off locally, where a nightly wipe of your
+    # own data would be a surprise.
+    demo_mode: bool = False
+    demo_reset_hour_ist: int = 3
+    # Where the reset script lives: next to the worker in the image, the repo's
+    # scripts/ folder when run from a checkout.
+    demo_reset_script: str = str(Path(__file__).resolve().parents[3] / "scripts" / "demo_reset.py")
+    demo_reset_timeout_sec: float = 120.0
+
 
 settings = Settings()

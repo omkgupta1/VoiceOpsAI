@@ -294,7 +294,7 @@ export function StatTile({ label, value, icon: Icon, t = 'accent', hint, delay =
 // ---------------------------------------------------------------- tabs
 
 export function Tabs<T extends string>({ tabs, value, onChange, id }: {
-  tabs: { value: T; label: string; count?: number; icon?: LucideIcon }[];
+  tabs: { value: T; label: string; count?: number; badge?: string; icon?: LucideIcon }[];
   value: T; onChange: (value: T) => void; id?: string;
 }) {
   const fallback = useId();
@@ -321,6 +321,12 @@ export function Tabs<T extends string>({ tabs, value, onChange, id }: {
               {/* Icons give way on narrow screens so a row of tabs stays one row. */}
               {Icon && <Icon size={14} className="hidden sm:block" />}
               {tab.label}
+              {tab.badge && (
+                <span className={`rounded-full px-1.5 text-[9px] font-bold tracking-wide uppercase ${
+                  active ? 'bg-white/25' : 'bg-[rgb(var(--accent-rgb)/0.12)] text-[var(--color-accent)]'}`}>
+                  {tab.badge}
+                </span>
+              )}
               {tab.count !== undefined && (
                 <span className={`rounded-full px-1.5 text-[10px] ${active ? 'bg-white/25' : 'bg-[var(--color-raised)]'}`}>
                   {tab.count}

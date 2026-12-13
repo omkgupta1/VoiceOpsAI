@@ -19,6 +19,7 @@ import { useMemo, useState } from 'react';
 import {
   api, tokens, type AdminRefund, type AdminUser, type Attempt, type AuditEntry, type Job, type Role, type Span,
 } from '@/lib/api';
+import { resetTime, useMeta } from '@/lib/meta';
 import { num, useLoad } from './data';
 import { useToast } from './providers';
 import {
@@ -123,6 +124,52 @@ function AuditLine({ entry, index }: { entry: AuditEntry; index: number }) {
   );
 }
 
+/**
+ * Public demo only: put the demo data back now. Same job as the nightly reset.
+ * Confirmed first, because it wipes what every other visitor is doing too.
+ */
+function DemoReset({ onDone }: { onDone: () => void }) {
+  const meta = useMeta();
+  const toast = useToast();
+  const [open, setOpen] = useState(false);
+  const [busy, setBusy] = useState(false);
+  if (!meta?.demo_mode) return null;
+
+  async function reset() {
+    setBusy(true);
+    try {
+      await api.demoReset();
+      setOpen(false);
+      toast('ok', 'Resetting the demo data', 'Fresh trips, refunds and tickets in a few seconds.');
+      // The job takes a few seconds; refresh once it has had time to land.
+      setTimeout(onDone, 6000);
+    } catch (caught) {
+      toast('bad', 'Could not reset the demo', (caught as Error).message);
+    } finally {
+      setBusy(false);
+    }
+  }
+
+  return (
+    <>
+      <Button variant="secondary" icon={RotateCcw} onClick={() => setOpen(true)}>Reset demo data</Button>
+      <Modal open={open} onClose={() => setOpen(false)} title="Reset the demo data?"
+        footer={<>
+          <Button variant="ghost" onClick={() => setOpen(false)}>Cancel</Button>
+          <Button variant="danger" loading={busy} icon={RotateCcw} onClick={() => void reset()}>Reset now</Button>
+        </>}>
+        <div className="space-y-2 text-[var(--color-muted)]">
+          <p>
+            Every trip, refund, escalation and conversation goes back to how the demo starts. This is
+            shared by everyone using the demo right now, not just you.
+          </p>
+          <p>It also happens automatically every night at {resetTime(meta)}, and can run once every 10 minutes.</p>
+        </div>
+      </Modal>
+    </>
+  );
+}
+
 export function AdminOverview() {
   const overview = useLoad(() => api.overview(), [], 15000);
   const calls = useLoad(() => api.callAnalytics(30), []);
@@ -136,7 +183,11 @@ export function AdminOverview() {
     <div>
       <PageHeader eyebrow="Control tower" title={<>Good to see you, <span className="grad-text">{name}</span></>}
         subtitle="Refunds waiting on you, the escalation queue, and everything that happened in the last day."
-        actions={<><Button href="/admin/refunds" icon={BadgeIndianRupee}>Review refunds</Button><Button variant="secondary" href="/admin/audit" icon={FileClock}>Audit log</Button></>} />
+        actions={<>
+          <Button href="/admin/refunds" icon={BadgeIndianRupee}>Review refunds</Button>
+          <Button variant="secondary" href="/admin/audit" icon={FileClock}>Audit log</Button>
+          <DemoReset onDone={() => { overview.reload(); pending.reload(); feed.reload(); }} />
+        </>} />
       {overview.error && <ErrorNote message={overview.error} />}
       <div className="mb-6 grid grid-cols-2 gap-4 lg:grid-cols-4">
         <StatTile label="Refunds awaiting approval" value={o ? num(o.refunds_pending) : null} icon={BadgeIndianRupee} t="accent" hint={o ? `${money(num(o.refunds_pending_amount))} on hold` : undefined} href="/admin/refunds" />

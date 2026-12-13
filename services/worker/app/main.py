@@ -26,6 +26,7 @@ import os
 import signal
 import time
 from contextlib import suppress
+from datetime import datetime, timedelta, timezone
 
 import voiceops_telemetry as telemetry
 from voiceops_queue import (
@@ -252,6 +253,7 @@ async def scheduler_loop() -> None:
     log.info("scheduler ready (every %.1fs)", settings.scheduler_interval_sec)
 
     last_sync_window: int | None = None
+    last_reset_day: str | None = None
     try:
         while not _shutdown.is_set():
             promoted = await consumer.promote_due()
@@ -262,6 +264,7 @@ async def scheduler_loop() -> None:
                 # Always worth a line: this means a worker died holding work.
                 log.warning("recovered %d job(s) from expired leases", recovered)
             last_sync_window = await _enqueue_flight_sync(client, last_sync_window)
+            last_reset_day = await _enqueue_demo_reset(client, last_reset_day)
             await _publish_depth(client)
             await asyncio.sleep(settings.scheduler_interval_sec)
     finally:
@@ -304,6 +307,42 @@ async def _enqueue_flight_sync(client: QueueClient, last_window: int | None) -> 
     if created:
         log.info("enqueued flight sync job=%s for window %d", job.id[:8], window)
     return window
+
+
+_IST = timezone(timedelta(hours=5, minutes=30))
+
+
+async def _enqueue_demo_reset(client: QueueClient, last_day: str | None) -> str | None:
+    """
+    On the public demo, enqueue the nightly data reset during its hour (IST).
+
+    Only *during* that hour, never "since": a worker restarted at noon must not
+    decide the morning's reset was missed and wipe the site while people are
+    using it. Missing a night is harmless; the next one catches up. The date is
+    the idempotency key, so two schedulers enqueue one reset between them.
+    """
+    if not settings.demo_mode:
+        return last_day
+    now = datetime.now(_IST)
+    day = now.date().isoformat()
+    if now.hour != settings.demo_reset_hour_ist or day == last_day:
+        return last_day
+    try:
+        job, created = await client.enqueue(
+            Job(
+                job_type="reset_demo",
+                priority=Priority.LOW,
+                idempotency_key=f"reset_demo:{day}",
+                max_attempts=3,
+                payload={"requested_by": "scheduler"},
+            )
+        )
+    except Exception as exc:
+        log.warning("could not enqueue the demo reset: %s", exc)
+        return last_day
+    if created:
+        log.info("enqueued nightly demo reset job=%s for %s", job.id[:8], day)
+    return day
 
 
 async def _publish_depth(client: QueueClient) -> None:

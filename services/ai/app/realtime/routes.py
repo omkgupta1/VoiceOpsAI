@@ -27,12 +27,17 @@ from pipecat.transports.smallwebrtc.request_handler import (
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCTransport
 from pydantic import BaseModel, Field
 
+from app.config import settings
 from app.core import caller as callers
 from app.realtime.pipeline import run_call
 
 router = APIRouter(prefix="/v1/realtime", tags=["realtime"])
 
-_handler = SmallWebRTCRequestHandler()
+_handler = SmallWebRTCRequestHandler(
+    # Plain URLs; see settings.webrtc_ice_servers for why production needs one.
+    ice_servers=[url.strip() for url in settings.webrtc_ice_servers.split(",") if url.strip()]
+    or None,
+)
 # Running calls, held so they are not garbage-collected mid-call.
 _calls: set[asyncio.Task] = set()
 

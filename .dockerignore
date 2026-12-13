@@ -1,0 +1,36 @@
+# Build context for the images built from the repo root (ai, worker, setup).
+#
+# The first block is a security boundary, not tidiness: anything not excluded
+# here is sent to the builder and can end up in a layer, and the images are
+# pushed to a registry.
+
+# --- Secrets: never in an image ---
+# Unlike .gitignore, a bare `.env` here matches only the repo root, so the
+# `**/` forms are what keep deploy/.env (the server's secrets) out.
+.env
+.env.*
+**/.env
+**/.env.*
+!**/.env.example
+**/*.pem
+**/*.key
+
+# --- Heavy or machine-local ---
+.git
+models/
+data/
+**/node_modules
+**/.next
+**/.venv
+**/__pycache__
+**/*.py[cod]
+**/.pytest_cache
+**/.ruff_cache
+**/*.egg-info
+**/*.tsbuildinfo
+.DS_Store
+
+# --- Not needed at runtime ---
+**/tests
+docs/
+infra/

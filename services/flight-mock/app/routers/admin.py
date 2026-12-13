@@ -84,6 +84,12 @@ async def sync_flights() -> dict:
     return await sync.run_sync()
 
 
+@router.post("/flights/restock")
+async def restock_bookings(past_days: int = 14) -> dict:
+    """Recreate the simulated bookings (demo reset). No AirLabs queries."""
+    return await sync.restock(past_days=max(0, min(past_days, 60)))
+
+
 @router.get("/flights/sync")
 async def sync_status() -> dict:
     """What the last sync left behind, and how much of the AirLabs budget is spent."""

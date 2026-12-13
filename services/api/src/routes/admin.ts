@@ -9,6 +9,7 @@ import { config } from '../config.js';
 import { audit } from '../lib/audit.js';
 import { query, queryOne } from '../lib/db.js';
 import { rejectIfNotUuid } from '../lib/ids.js';
+import { enqueue, redis } from '../lib/queue.js';
 
 const Decision = z.object({ note: z.string().trim().max(500).optional() });
 
@@ -141,6 +142,12 @@ export async function adminRoutes(app: FastifyInstance): Promise<void> {
     if (rejectIfNotUuid(id, 'id', reply)) return;
     const parsed = UserUpdate.safeParse(request.body);
     if (!parsed.success) return fail(reply, 400, 'INVALID_BODY', parsed.error.issues[0]?.message ?? 'Invalid');
+    if (config.demoMode) {
+      // On the public demo one visitor could otherwise deactivate the admin
+      // login, or demote it, for everyone else.
+      return fail(reply, 403, 'DEMO_ACCOUNT_LOCKED',
+        "Roles and access can't be changed on the public demo; every login is shared.");
+    }
     if (id === user.sub) {
       // Locking yourself out (or demoting the last admin) is one click away otherwise.
       return fail(reply, 409, 'CANNOT_CHANGE_SELF', "You can't change your own role or status");
@@ -160,6 +167,37 @@ export async function adminRoutes(app: FastifyInstance): Promise<void> {
     );
     await audit(request, 'user.updated', { type: 'user', id }, parsed.data);
     return { user: updated };
+  });
+
+  // ---------- The public demo: put the data back ----------
+  //
+  // The same job the worker runs nightly (scripts/demo_reset.py), on demand.
+  // One reset per 10 minutes across everyone: every visitor can be an admin,
+  // and a reset wipes what the others are in the middle of.
+
+  app.post('/api/admin/demo/reset', { preHandler: requires('users:manage') }, async (request, reply) => {
+    if (!config.demoMode) {
+      return fail(reply, 409, 'NOT_A_DEMO', 'Demo reset is only available on the public demo');
+    }
+    const user = request.user as TokenPayload;
+    const cooldown = `${config.queueNamespace}:demo-reset:cooldown`;
+    const claimed = await redis.set(cooldown, user.email, 'EX', 600, 'NX');
+    if (!claimed) {
+      const wait = Math.max(1, Math.ceil((await redis.ttl(cooldown)) / 60));
+      return reply.code(429).header('retry-after', String(wait * 60)).send({ error: {
+        code: 'RATE_LIMITED',
+        message: `The demo was reset recently. You can reset it again in ${wait} minute${wait === 1 ? '' : 's'}.`,
+        retryable: true,
+      } });
+    }
+    const { job } = await enqueue({
+      jobType: 'reset_demo',
+      priority: 'HIGH',
+      maxAttempts: 2,
+      payload: { requested_by: user.email },
+    });
+    await audit(request, 'demo.reset_requested', { type: 'job', id: job.id });
+    return reply.code(202).send({ job_id: job.id });
   });
 
   // ---------- Logs: the audit trail and distributed traces ----------

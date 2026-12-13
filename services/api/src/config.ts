@@ -58,4 +58,32 @@ export const config = {
   jaegerUrl: get('JAEGER_QUERY_URL', 'http://127.0.0.1:16686'),
   jwtSecret: get('JWT_SECRET', 'dev-only-change-me'),
   jwtExpiresIn: get('JWT_EXPIRES_IN', '8h'),
+
+  // Behind Caddy in production: trust its X-Forwarded-For, so per-IP limits
+  // see the visitor's address rather than the proxy's.
+  trustProxy: get('TRUST_PROXY', 'false') === 'true',
+  // Who may call the API from another origin. '*' locally (the dev dashboard
+  // runs on :3001, the API on :3000). Empty in production: the portals and the
+  // API share one origin there, so no cross-origin access is granted at all.
+  corsOrigins: get('CORS_ORIGINS', '*'),
+
+  // The public demo: shared logins whose password, role and access can't be
+  // changed, a nightly data reset, and an admin "reset now" button.
+  demoMode: get('DEMO_MODE', 'false') === 'true',
+  demoResetHourIst: Number(get('DEMO_RESET_HOUR_IST', '3')),
+
+  // Usage limits, for the public site where every visitor shares one Groq
+  // key. 0 = no limit, the default: locally they would only get in the way of
+  // tests and development. deploy/compose.yml sets them.
+  limits: {
+    turnsPerHour: Number(get('LIMIT_TURNS_PER_HOUR', '0')),
+    callsPerHour: Number(get('LIMIT_CALLS_PER_HOUR', '0')),
+    loginsPerMinute: Number(get('LIMIT_LOGINS_PER_MINUTE', '0')),
+  },
 } as const;
+
+// A production API signing tokens with the well-known development secret would
+// accept a token anyone can mint. Refuse to start instead.
+if (config.env === 'production' && config.jwtSecret === 'dev-only-change-me') {
+  throw new Error('JWT_SECRET is the development default; set a real one for production');
+}

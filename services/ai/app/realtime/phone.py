@@ -228,7 +228,10 @@ def twiml(stream_url: str, token: str) -> str:
 async def status() -> dict[str, Any]:
     """Whether phone calls can be made right now, and if not, why."""
     if not twilio.configured():
-        return {"enabled": False, "reason": "Twilio is not configured in .env"}
+        # The public demo runs without Twilio (its trial can't place these
+        # calls). The portals show the option as "coming soon" on this flag.
+        return {"enabled": False, "coming_soon": True,
+                "reason": "Twilio is not configured in .env"}
     if not _allowed():
         return {"enabled": False, "reason": "PHONE_ALLOWED_NUMBERS is empty"}
     try:

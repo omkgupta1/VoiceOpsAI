@@ -7,6 +7,8 @@ import { z } from 'zod';
 import { queryOne } from '../lib/db.js';
 import { requires, type TokenPayload } from '../auth/plugin.js';
 import { audit } from '../lib/audit.js';
+import { limited } from '../lib/limits.js';
+import { config } from '../config.js';
 import { ROLE_PERMISSIONS, type Role } from '../auth/rbac.js';
 
 const LoginBody = z.object({
@@ -26,6 +28,11 @@ interface UserRow {
 
 export async function authRoutes(app: FastifyInstance): Promise<void> {
   app.post('/api/auth/login', async (request, reply) => {
+    // Per address, counted before the password check: it's the guessing it
+    // exists to slow down, and failed attempts are exactly the ones to count.
+    if (await limited(reply, `login:${request.ip}`, config.limits.loginsPerMinute, 60, 'sign-in attempts')) {
+      return reply;
+    }
     const parsed = LoginBody.safeParse(request.body);
     if (!parsed.success) {
       return reply.code(400).send({

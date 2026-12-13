@@ -428,11 +428,16 @@ export function SupportPanel({ role, historyHref, focusPnr = null, onClearFocus 
 
   // ---------- call my phone ----------
 
+  // Asked up front, not when the tab opens: the tab itself says "Soon" when
+  // this deployment has no phone line yet.
   useEffect(() => {
-    if (mode !== 'phone' || phone) return;
-    setNumber((n) => n || localStorage.getItem('voiceops.phone') || '');
     api.phoneStatus().then(setPhone).catch((caught) => setPhone({ enabled: false, reason: (caught as Error).message }));
-  }, [mode, phone]);
+  }, []);
+
+  useEffect(() => {
+    if (mode !== 'phone') return;
+    setNumber((n) => n || localStorage.getItem('voiceops.phone') || '');
+  }, [mode]);
 
   useEffect(() => {
     if (!phoneCall || phoneCall.state === 'ended') return;
@@ -522,7 +527,11 @@ export function SupportPanel({ role, historyHref, focusPnr = null, onClearFocus 
 
   const modes = [
     { value: 'call' as const, label: 'Voice call', icon: Headphones },
-    { value: 'phone' as const, label: 'Call my phone', icon: PhoneIcon },
+    // "Phone" + a Soon badge is as wide as "Call my phone" alone, so the three
+    // tabs stay on one row.
+    phone?.coming_soon
+      ? { value: 'phone' as const, label: 'Phone', icon: PhoneIcon, badge: 'Soon' }
+      : { value: 'phone' as const, label: 'Call my phone', icon: PhoneIcon },
     { value: 'chat' as const, label: 'Chat', icon: Keyboard },
   ];
 
@@ -604,7 +613,20 @@ export function SupportPanel({ role, historyHref, focusPnr = null, onClearFocus 
                   >
                     <Phone size={38} />
                   </motion.div>
-                  {phone && !phone.enabled ? (
+                  {phone?.coming_soon ? (
+                    <div className="mx-auto max-w-sm text-center">
+                      <p className="text-[15px] font-bold">Calling your phone is coming soon</p>
+                      <p className="mt-1.5 text-[13px] text-[var(--color-muted)]">
+                        The agent will ring your mobile and talk to you there. Until then, try a{' '}
+                        <button className="font-semibold text-[var(--color-accent)] hover:underline" onClick={() => { setMode('call'); newChat(); }}>
+                          voice call
+                        </button>{' '}in your browser, or{' '}
+                        <button className="font-semibold text-[var(--color-accent)] hover:underline" onClick={() => { setMode('chat'); newChat(); }}>
+                          chat
+                        </button>.
+                      </p>
+                    </div>
+                  ) : phone && !phone.enabled ? (
                     <p className="rounded-2xl border px-4 py-3 text-center text-[13px]" style={tone('warn', 0.08, 0.25)}>
                       <span className="text-[var(--color-ink)]">Phone calls are off right now. {phone.reason}</span>
                     </p>
