@@ -160,10 +160,9 @@ The UDP range is wide because aiortc binds a random port per call from Linux's
 ephemeral range and has no setting to narrow it. Nothing else listens on UDP
 there.
 
-If the admin's home IP changes, SSH stops working. Update the `ssh-from-admin`
-rule (`SSH_FROM=<new ip> deploy/azure/create-vm.sh` re-applies everything
-safely), or get in through the portal's serial console, which is enabled for
-this.
+If the admin's IP changes (a new network, or the ISP rotating it), SSH times
+out. Run `make server-allow-me`: it points the `ssh-from-admin` rule at the
+current IP. The portal's serial console is the fallback.
 
 **First deploy, step by step** (from the Mac, in the repo):
 
@@ -250,5 +249,5 @@ settings → Change visibility → Public (7 packages). Until then the server lo
 | 2 | Hardening: rate limits, demo-data reset, "coming soon" phone button | done |
 | 3 | Create the VM, firewall, DNS, first deploy | done: live at https://voice-ops.live (2026-12-14) |
 | 4 | GitHub Actions: test → build → push to GHCR → pull-based deploy | built and tested on the server; goes live with the first push |
-| 5 | New Relic + Sentry, backups, uptime check | |
+| 5 | New Relic + Sentry, backups, uptime check | skipped for now (optional) |
 | 6 | Verify from outside: phone on mobile data, voice call, load test | |

@@ -64,8 +64,8 @@ voice agent, which reads it back and waits for a yes.
 - **Voice call:** WebRTC to Pipecat (`lib/realtime.ts`). A big animated orb shows
   whose turn it is; it scales with your microphone level while you talk.
 - **Call my phone:** the agent rings you through Twilio. The transcript follows
-  in the panel by polling the saved turns (blocked on a Twilio trial account; see
-  INTERVIEW-PREP).
+  in the panel by polling the saved turns. Shown as "coming soon" in production:
+  a Twilio trial account can't stream call audio.
 - **Chat:** typed turns through `/api/voice/turn`.
 
 **Starting from a flight.** "Talk to the agent about this flight" in a trip's

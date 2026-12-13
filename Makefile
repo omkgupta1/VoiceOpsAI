@@ -31,7 +31,7 @@ NODE_ENV_SETUP := export PATH="$$HOME/.local/share/fnm/aliases/default/bin:$$PAT
         ai eval test-gate test-voice worker queue test-queue api test-rbac web \
         prod-build prod-up prod-ps prod-logs prod-down \
         server-ssh server-bootstrap server-env server-sync server-deploy server-first-run \
-        server-ps server-logs server-timer server-releases
+        server-ps server-logs server-timer server-releases server-allow-me
 
 help: ## Show this help
 	@echo ""
@@ -257,6 +257,11 @@ VM_KEY  ?= $(HOME)/.ssh/voiceops_azure
 VM_DIR  := /opt/voiceops
 VM_SSH   = ssh -i $(VM_KEY) -o StrictHostKeyChecking=accept-new $(VM_USER)@$(VM_HOST)
 VM_DC    = cd $(VM_DIR) && docker compose -p voiceops --env-file deploy/.env -f deploy/compose.yml
+
+server-allow-me: ## Point the server's SSH firewall rule at this machine's current public IP
+	@ip=$$(curl -fsS --max-time 10 https://api.ipify.org) && \
+	  az network nsg rule update -g voiceops-rg --nsg-name voiceops-vm-nsg -n ssh-from-admin \
+	    --source-address-prefixes "$$ip/32" -o none && echo "  SSH now allowed from this machine's IP only"
 
 server-ssh: ## Open a shell on the production server
 	@$(VM_SSH)

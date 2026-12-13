@@ -2,7 +2,7 @@
 Phone calls: who may be rung, and which audio streams are let in.
 
 Twilio and Postgres are replaced; nothing here places a real call. The live
-path (Twilio → tunnel → pipeline) is checked by hand: see INTERVIEW-PREP §26.
+path (Twilio → tunnel → pipeline) is checked by hand.
 """
 
 from __future__ import annotations

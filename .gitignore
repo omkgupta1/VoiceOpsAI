@@ -44,3 +44,7 @@ audio-out/
 data/reference/
 services/flight-mock/vendor/
 services/mcp-tools/vendor/
+
+# Personal notes: kept locally, not published with the repo.
+INTERVIEW-PREP.md
+RESUME-PROMPT.md

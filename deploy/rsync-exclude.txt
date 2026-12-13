@@ -24,3 +24,7 @@ __pycache__/
 *.egg-info/
 *.tsbuildinfo
 .DS_Store
+
+# Personal notes (untracked, local only)
+/INTERVIEW-PREP.md
+/RESUME-PROMPT.md
