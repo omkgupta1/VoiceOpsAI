@@ -60,6 +60,7 @@ READ_ONLY = frozenset({
     "escalate_to_human",
     "get_booking",
     "get_reschedule_options",
+    "search_policy",
 })
 # Listed for the tests and the reader; any tool not in READ_ONLY is gated anyway.
 MUTATING = frozenset({"cancel_booking", "reschedule_booking"})

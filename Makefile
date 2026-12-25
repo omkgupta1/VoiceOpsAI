@@ -28,7 +28,7 @@ NODE_ENV_SETUP := export PATH="$$HOME/.local/share/fnm/aliases/default/bin:$$PAT
         test test-unit test-integration test-load test-realtime lint lint-fix \
         migrate migrate-status seed reference db-reset chaos chaos-status chaos-off \
         sync-flights flights-status \
-        ai eval test-gate test-voice worker queue test-queue api test-rbac web \
+        ai eval policy-index eval-policy test-gate test-voice worker queue test-queue api test-rbac web \
         prod-build prod-up prod-ps prod-logs prod-down \
         server-ssh server-bootstrap server-env server-sync server-deploy server-first-run \
         server-ps server-logs server-timer server-releases server-allow-me
@@ -153,6 +153,12 @@ lint-fix: ## Apply every fix ruff can make safely
 
 eval: ## Measure tool selection (RUNS=3 to stabilise, MODE=compare vs unscoped)
 	@cd $(AI_DIR) && uv run python eval_tools.py --runs $(RUNS) --mode $(MODE)
+
+policy-index: ## Build the policy search index from policies/*.md (needs deploy/azure/create-rag.sh once)
+	@uv run --quiet scripts/policy_index.py
+
+eval-policy: ## Score policy answers and refusals on real Azure (MODE=compare for search methods)
+	@cd services/mcp-tools && uv run python eval_policy.py $(if $(filter compare,$(MODE)),--mode compare,) --runs $(RUNS)
 
 test-gate: ## Verify the confirmation gate still blocks unconfirmed booking changes
 	@cd $(AI_DIR) && uv run pytest tests/test_gate.py -v

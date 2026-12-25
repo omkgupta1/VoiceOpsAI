@@ -27,7 +27,7 @@ async def _tools():
         return {t.name: t for t in (await client.list_tools()).tools}
 
 
-async def test_all_nine_tools_are_served_with_their_exact_descriptions() -> None:
+async def test_all_ten_tools_are_served_with_their_exact_descriptions() -> None:
     tools = await _tools()
 
     assert set(tools) == set(CATALOG)

@@ -1,7 +1,7 @@
 """
 VoiceOps MCP tool server.
 
-Serves the agent's nine tools over MCP (Streamable HTTP at /mcp), between the AI
+Serves the agent's ten tools over MCP (Streamable HTTP at /mcp), between the AI
 service and the flight service:
 
     AI service (MCP client) ──/mcp──► this server ──HTTP──► flight service

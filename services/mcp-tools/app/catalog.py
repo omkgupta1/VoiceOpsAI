@@ -110,4 +110,19 @@ CATALOG: dict[str, dict[str, Any]] = {'check_flight_status': {'name': 'check_fli
                              'arguments': {'flight_number': 'The flight number, e.g. '
                                                             'AI302 or 6E455'},
                              'required': ['flight_number'],
-                             'mutating': False}}
+                             'mutating': False},
+ 'search_policy': {'name': 'search_policy',
+                   'description': 'Answer a general question about the airline\'s rules: '
+                                  'baggage allowance, fees, refund and cancellation '
+                                  'rules, check-in times, ID, delays and compensation, '
+                                  'children, pets, special assistance, name corrections. '
+                                  'Always use this for such questions, never your own '
+                                  'knowledge. Not for looking up or changing a '
+                                  'particular booking or flight.',
+                   'arguments': {'question': 'The customer\'s question as one complete '
+                                             'sentence, using only details they said '
+                                             'in this conversation. Do not add their '
+                                             'membership tier, fare or airline unless '
+                                             'they asked about it.'},
+                   'required': ['question'],
+                   'mutating': False}}

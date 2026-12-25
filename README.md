@@ -62,7 +62,8 @@ Everything runs locally first, then on a local `kind` cluster, then on AWS.
 | `services/ai/` | FastAPI — providers, tools, flows, turn orchestrator |
 | `services/api/` | Fastify + TypeScript — REST, auth, RBAC |
 | `services/worker/` | Python — queue consumer, scheduler, retry engine |
-| `services/mcp-tools/` | The agent's 9 tools as an MCP server — bearer secret, Host/Origin checks, gate-signed tokens for cancel/reschedule |
+| `services/mcp-tools/` | The agent's 10 tools as an MCP server — bearer secret, Host/Origin checks, gate-signed tokens for cancel/reschedule |
+| `policies/` | The fictional airline's rules, the only source for policy answers ([ADR 0007](docs/decisions/0007-policy-answers-are-checked-by-code.md)) |
 | `services/flight-mock/` | Fake airline backend with an injectable chaos engine |
 | `services/web/` | Next.js: landing page and the three role portals |
 | `db/migrations/` | Raw SQL — the single source of truth for the schema |

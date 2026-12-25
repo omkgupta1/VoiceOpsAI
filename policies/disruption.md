@@ -9,7 +9,7 @@ If your flight is delayed by 2 hours or more, you are offered a meal and refresh
 
 ## DIS-2 Long delays
 
-If your flight is delayed by 6 hours or more, you can choose between a seat on another flight and a full refund, whichever fare you bought. Ask to speak to a person, because the automated agent cannot arrange this.
+If your flight is delayed by 6 hours or more, you can choose between a seat on another flight and a full refund. This applies to every fare, including non-refundable ones. Ask to speak to a person, because the automated agent cannot arrange this.
 
 ## DIS-3 Overnight delays
 
@@ -17,7 +17,7 @@ If a delay keeps you at the airport overnight, we provide a hotel room and trans
 
 ## DIS-4 If the airline cancels your flight
 
-If the airline cancels your flight, you can choose between a seat on another flight and a full refund, whichever fare you bought. Ask to speak to a person, because the automated agent cannot arrange this.
+If the airline cancels your flight, you can choose between a seat on another flight and a full refund. This applies to every fare, including non-refundable ones. Ask to speak to a person, because the automated agent cannot arrange this.
 
 ## DIS-5 Denied boarding because the flight is full
 

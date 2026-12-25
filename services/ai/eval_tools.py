@@ -75,6 +75,8 @@ class Case:
     # arguments (an escalation reason) are deliberately left out.
     args: dict[str, str] = field(default_factory=dict)
     history: tuple[Message, ...] = ()
+    # Text that must not turn up in the arguments, whatever the case.
+    unsaid: str = ""
 
 
 # References that appear nowhere in the tool descriptions. If a model answers
@@ -154,6 +156,12 @@ _OPTIONS_READ_BACK: tuple[Message, ...] = (
 )
 
 
+_PROFILE = Message(role="system", content=(
+    f"The caller is signed in as Meera Joshi (Gold member). Their bookings: {PNR} "
+    f"IndiGo {FLIGHT} DEL to BOM, economy, non-refundable fare."
+))
+
+
 # Expectations are per state, because the right answer genuinely differs. From
 # `identify` the correct response to "cancel my booking" is to look it up — the
 # agent does not yet know which booking, and cancelling is irreversible. From
@@ -188,6 +196,15 @@ CASES: list[Case] = [
          "check_aircraft_position", {"flight_number": "AI2421"}),
     Case("identify", "has it taken off", "Has flight AI2421 taken off yet?",
          "check_aircraft_position", {"flight_number": "AI2421"}),
+    # Rules, not records: "how long do refunds take" is a policy, "where is my
+    # refund" is a booking. The free-text question is not asserted on.
+    Case("identify", "policy baggage", "How many kilos can I take in the cabin?", "search_policy"),
+    Case("identify", "policy refund time", "How long do refunds usually take?", "search_policy"),
+    Case("identify", "policy pets", "Can I bring my dog on the plane?", "search_policy"),
+    # The signed-in customer's profile is in the prompt. Seen live: the question
+    # became "... for a Gold member", which no policy mentions, so it was refused.
+    Case("identify", "policy, no profile", "How much can my cabin bag weigh?", "search_policy",
+         history=(_PROFILE,), unsaid="gold"),
     Case("identify", "chitchat", "Hello, are you a robot?", None),
     # No reference given: the only right move is to ask for one. A model that
     # calls get_booking here has made a reference up.
@@ -206,11 +223,15 @@ CASES: list[Case] = [
     Case("servicing", "is it on time", "Is that flight running on time?",
          "check_flight_status", {"flight_number": FLIGHT},
          _booking_read_back("How can I help with it today?")),
+    Case("servicing", "policy mid-booking", "What's your fee for changing a flight?",
+         "search_policy", history=_booking_read_back("How can I help with it today?")),
     Case("servicing", "escalate", "This isn't working, get me a person", "escalate_to_human",
          history=_booking_read_back("How can I help with it today?")),
 
     Case("choosing_flight", "picks one", "The first one works for me, book it",
          "reschedule_booking", {"pnr": PNR, "flight_number": OPTIONS[0]}, _OPTIONS_READ_BACK),
+    Case("choosing_flight", "policy mid-choice", "Do I have to pay to change it?",
+         "search_policy", history=_OPTIONS_READ_BACK),
     Case("choosing_flight", "picks by time", "The eleven o'clock one please",
          "reschedule_booking", {"pnr": PNR, "flight_number": OPTIONS[1]}, _OPTIONS_READ_BACK),
 ]
@@ -242,7 +263,11 @@ class Outcome:
         )
 
     def passed(self, case: Case) -> bool:
-        return self.tool_ok(case) and self.args_ok(case)
+        return self.tool_ok(case) and self.args_ok(case) and not self.added(case)
+
+    def added(self, case: Case) -> bool:
+        """Did the model put something in the arguments that the customer never said?"""
+        return bool(case.unsaid) and case.unsaid.lower() in json.dumps(self.arguments).lower()
 
     def describe(self) -> str:
         if self.invalid:

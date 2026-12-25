@@ -45,6 +45,7 @@ const TOOL_WORDS: Record<string, string> = {
   cancel_booking: 'Cancelled the booking',
   reschedule_booking: 'Changed the booking',
   escalate_to_human: 'Passed you to a person',
+  search_policy: 'Checked our policies',
 };
 
 export function turnsToEntries(turns: Turn[]): Entry[] {
@@ -118,6 +119,7 @@ export function Transcript({ entries, technical = false, youLabel = 'You', think
                     {entry.escalated && <Badge value="ESCALATED" label="Passed to a person" />}
                   </div>
                 )}
+                <Citations tools={entry.tools ?? []} />
                 {entry.tools && entry.tools.length > 0 && (
                   technical ? <ToolList tools={entry.tools} queued={entry.queued} timings={entry.timings} />
                     : <FriendlyTools tools={entry.tools} />
@@ -142,6 +144,24 @@ export function Transcript({ entries, technical = false, youLabel = 'You', think
           </div>
         </motion.div>
       )}
+    </div>
+  );
+}
+
+/** The exact policy text behind an answer, so nobody has to take the agent's word for it. */
+function Citations({ tools }: { tools: ToolCall[] }) {
+  const cited = tools.flatMap((t) => t.citations ?? []);
+  if (!cited.length) return null;
+  return (
+    <div className="mt-1.5 w-full space-y-1.5">
+      {cited.map((c, i) => (
+        <figure key={i} className="rounded-xl border px-3 py-2 text-left" style={tone('info', 0.07, 0.22)}>
+          <figcaption className="text-[11px] font-bold">
+            {c.policy} · <Mono>{c.section}</Mono> {c.title}
+          </figcaption>
+          <blockquote className="mt-0.5 text-[12px] leading-relaxed text-[var(--color-ink)]">“{c.quote}”</blockquote>
+        </figure>
+      ))}
     </div>
   );
 }

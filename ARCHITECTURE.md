@@ -21,7 +21,7 @@ itself instead of losing your request.
 | **Dashboard** | The web UI you log into | :3001 | Next.js + React |
 | **Platform API** | The front door. Checks who you are, what you're allowed to do | :3000 | Node + Fastify |
 | **AI service** | Speech → thinking → speech. Decides which tool to run | :8000 | Python + FastAPI |
-| **MCP tool server** | The AI's 9 tools, served over MCP. The only thing the AI calls to act | :8003 (loopback only) | Python + MCP SDK |
+| **MCP tool server** | The AI's 10 tools, served over MCP. The only thing the AI calls to act | :8003 (loopback only) | Python + MCP SDK |
 | **Flight service** | A fake airline backend, with a "break it" switch | :8002 | Python + FastAPI |
 | **Worker** | Does background work, retries what failed | no port | Python |
 | **Datastores** | Postgres (memory) + Redis (the job queue) | :5432 / :6379 | — |
@@ -140,7 +140,7 @@ This is the heart of the project. It is written from raw Redis commands on purpo
 | File | What it does |
 |---|---|
 | `tools/base.py` | What a tool is: a name, a schema the model sees, and a result. Tools return failures, never throw. Knows nothing about MCP. |
-| `tools/mcp.py` | Fetches the 9 tools from the MCP tool server at startup and calls them over MCP. Decides *itself* which tools are dangerous (fails closed), uses a fresh MCP client per call (survives tool-server restarts), and turns every network failure into a normal tool result. |
+| `tools/mcp.py` | Fetches the 10 tools from the MCP tool server at startup and calls them over MCP. Decides *itself* which tools are dangerous (fails closed), uses a fresh MCP client per call (survives tool-server restarts), and turns every network failure into a normal tool result. |
 | `tools/confirmation.py` | Signs the gate's approval: an HMAC token bound to one tool, one booking, one minute. A copy of the tool server's verifier, kept identical by tests. |
 
 **Real-time calls — talk without a button (Pipecat)**
@@ -205,7 +205,7 @@ Protocol, to run a tool.
 | File | What it does |
 |---|---|
 | `app/main.py` | Starts the server: MCP at `/mcp` (stateless HTTP), plus `/health` and `/metrics`. Refuses to start without both secrets. Checks the bearer secret on every MCP request; refuses unexpected `Host` (421) and any browser `Origin` (403). |
-| `app/server.py` | The 9 tools, with MCP annotations (read-only vs destructive). Cancel and reschedule check the gate's token first. Unknown arguments are refused before any tool runs. |
+| `app/server.py` | The 10 tools, with MCP annotations (read-only vs destructive). Cancel and reschedule check the gate's token first. Unknown arguments are refused before any tool runs. |
 | `app/catalog.py` | The exact tool descriptions the model reads — copied by syntax tree from the old in-process tools, so the eval still measures the same text. |
 | `app/flight.py` | The tool handlers: HTTP calls to the flight service, misheard-ID cleanup ("AI 858" → "AI858"), response-shape checks. |
 | `app/confirmation.py` | Verifies the gate's token. |

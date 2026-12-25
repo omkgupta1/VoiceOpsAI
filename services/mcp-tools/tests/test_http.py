@@ -24,7 +24,7 @@ def http():
 
 def test_health_needs_no_token(http) -> None:
     body = http.get("/health").json()
-    assert body["status"] == "ok" and len(body["tools"]) == 9
+    assert body["status"] == "ok" and len(body["tools"]) == 10
 
 
 @pytest.mark.parametrize("authorization", [None, "Bearer wrong", "unit-test-bearer", "Basic x"])

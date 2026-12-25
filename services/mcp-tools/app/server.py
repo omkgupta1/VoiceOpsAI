@@ -1,7 +1,8 @@
 """
 The agent's tools, as an MCP server.
 
-Nine tools, each a thin wrapper over a handler in `flight.py`, described with the
+Ten tools, each a thin wrapper over a handler in `flight.py` (or `policy.py`, for
+questions about the airline's rules), described with the
 exact text in `catalog.py`. Every result travels as structured content with
 `isError` set on failure (see `results.py`).
 
@@ -34,7 +35,7 @@ from mcp_types import INVALID_PARAMS, CallToolResult, ToolAnnotations
 from pydantic import Field
 from voiceops_telemetry import metrics
 
-from app import flight
+from app import flight, policy
 from app.catalog import CATALOG
 from app.config import settings
 from app.confirmation import verify
@@ -159,6 +160,12 @@ async def check_aircraft_position(
     return (await flight.check_aircraft_position(flight_number)).to_mcp()
 
 
+async def search_policy(
+    question: Annotated[str, _arg("search_policy", "question")],
+) -> CallToolResult:
+    return (await policy.search_policy(question)).to_mcp()
+
+
 # ---------- Mutating: gated by a confirmation token ----------
 
 
@@ -181,7 +188,7 @@ async def reschedule_booking(
 
 
 for _fn in (check_flight_status, get_booking, get_reschedule_options, check_refund_status,
-            escalate_to_human):
+            escalate_to_human, search_policy):
     _register(_fn, _READ_ONLY)
 for _fn in (check_airport_weather, check_aircraft_position):
     _register(_fn, _LIVE_DATA)

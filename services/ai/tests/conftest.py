@@ -41,6 +41,7 @@ STUB_ARGUMENTS = {
     "escalate_to_human": ["reason"],
     "check_airport_weather": ["airport_code"],
     "check_aircraft_position": ["flight_number"],
+    "search_policy": ["question"],
 }
 assert set(STUB_ARGUMENTS) == READ_ONLY | MUTATING
 

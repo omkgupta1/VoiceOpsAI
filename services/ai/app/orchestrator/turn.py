@@ -29,6 +29,7 @@ from app.config import settings
 from app.core import caller
 from app.core.queue import enqueue_retry
 from app.flows.loader import get_flow
+from app.orchestrator import policy
 from app.orchestrator.prompt import SYSTEM_PROMPT
 from app.providers.base import LLMProvider, Message, ProviderError
 from app.tools import confirmation
@@ -45,6 +46,7 @@ _TOOL_INTENTS = {
     "reschedule_booking": "RESCHEDULE_FLIGHT",
     "check_refund_status": "CHECK_REFUND_STATUS",
     "escalate_to_human": "SPEAK_TO_HUMAN",
+    "search_policy": "ASK_POLICY",
 }
 
 
@@ -56,9 +58,12 @@ class ToolInvocation:
     duration_ms: int
     error_code: str | None = None
     error_message: str | None = None
+    # The policy sections an answer rests on, for the transcript.
+    citations: list[dict[str, Any]] = field(default_factory=list)
 
     def as_dict(self) -> dict[str, Any]:
         return {
+            **({"citations": self.citations} if self.citations else {}),
             "name": self.name,
             "arguments": self.arguments,
             "ok": self.ok,
@@ -110,6 +115,20 @@ class TurnResult:
 # apology than an empty response played as silence down the line.
 _FALLBACK_REPLY = (
     "Sorry, I ran into a problem handling that. Let me pass you to a colleague."
+)
+
+
+# Said as the call is handed over. Not left to the model: asked for a reply with
+# no tools left to offer, it has read the tool's JSON result out to the customer.
+_HANDING_OVER = (
+    "I'm passing you to one of my colleagues now. They can see this conversation, "
+    "so you won't have to repeat yourself."
+)
+
+# Every reply once the call has been handed over.
+_WITH_A_PERSON = (
+    "I've passed this to one of my colleagues, and they'll take it from here. "
+    "I can't help any further on this call myself."
 )
 
 
@@ -183,6 +202,17 @@ async def run_turn(
     flow = get_flow(flow_id)
     current_state = flow_state if flow_state in flow.states else flow.initial
 
+    # A person has the conversation now. The model has no tools here, so anything
+    # it said would be invented, and it did say things: seen live, it offered two
+    # flights that nobody had looked up.
+    if flow.state(current_state).terminal and not flow.state(current_state).tools:
+        return TurnResult(
+            reply=_WITH_A_PERSON, intent=None, escalated=False,
+            total_ms=int((time.perf_counter() - started) * 1000),
+            informed_bookings=set(informed_bookings or ()),
+            flow_id=flow.id, flow_state=current_state,
+        )
+
     # A state's `purpose` is documentation for whoever reads the YAML. It is
     # deliberately NOT appended to the system prompt: adding that one line cost
     # 28% of tool-selection accuracy with all tools offered, and 12% when
@@ -206,6 +236,8 @@ async def run_turn(
     executed_this_turn = 0
     # What ran this turn, as (booking it concerned, whether it changed anything).
     ran_this_turn: list[tuple[str, bool]] = []
+    # What each policy search this turn found, ready to be said.
+    policy_replies: list[str] = []
     provider = model = ""
     models_used: list[str] = []
     truncated = False
@@ -264,7 +296,18 @@ async def run_turn(
 
         if not response.wants_tools:
             reply = (response.content or "").strip() or None
-            break
+            if (
+                reply is not None and offer_tools and not invocations
+                and policy.TOOL in flow.state(current_state).tools
+                and policy.states_a_rule(reply)
+            ):
+                # A policy stated from the model's own knowledge, or half
+                # remembered from earlier. Dropped unsaid, and looked up instead.
+                metrics.policy_answers_total.labels("forced_search").inc()
+                reply = None
+                response.tool_calls = [policy.forced_search(user_message, history or [])]
+            else:
+                break
 
         messages.append(
             Message(role="assistant", content=response.content, tool_calls=response.tool_calls)
@@ -449,6 +492,9 @@ async def run_turn(
             if (moved := flow.next_state(current_state, call.name, result.ok)) is not None:
                 current_state = moved
 
+            if call.name == policy.TOOL:
+                metrics.policy_answers_total.labels(policy.outcome(result)).inc()
+
             tools_ms += result.duration_ms
             invocations.append(
                 ToolInvocation(
@@ -458,20 +504,41 @@ async def run_turn(
                     duration_ms=result.duration_ms,
                     error_code=result.error_code,
                     error_message=result.error_message,
+                    citations=policy.citations(call.name, result),
                 )
             )
+            if call.name == policy.TOOL:
+                policy_replies.append(policy.reply(result))
             messages.append(
                 Message(
                     role="tool",
-                    content=result.to_model_content(),
+                    content=policy.told(result) if call.name == policy.TOOL
+                    else result.to_model_content(),
                     tool_call_id=call.id,
                     name=call.name,
                 )
             )
+        # Only the policies were asked, and they have answered: going back to the
+        # model would cost another second of silence for nothing.
+        if (
+            policy_replies and all(i.name == policy.TOOL for i in invocations)
+            and not policy.may_ask_more(user_message)
+        ):
+            break
+        if (
+            any(i.name == "escalate_to_human" and i.ok for i in invocations)
+            and all(i.name in ("escalate_to_human", policy.TOOL) for i in invocations)
+        ):
+            reply = _HANDING_OVER
+            break
     else:
         truncated = True
 
-    if reply is None and degraded:
+    if policy_replies and all(i.name == policy.TOOL for i in invocations):
+        # Nothing but policy happened, so anything the model added is unfounded.
+        reply = policy.compose(policy_replies, None)
+        degraded = False
+    elif reply is None and degraded:
         # The model is unavailable; asking it again would only fail again.
         reply = _reply_from_invocations(invocations)
     elif reply is None:
@@ -485,6 +552,9 @@ async def run_turn(
         except ProviderError:
             degraded = True
             reply = _reply_from_invocations(invocations)
+
+    if policy_replies and any(i.name != policy.TOOL for i in invocations):
+        reply = policy.compose(policy_replies, reply)
 
     escalated = any(i.name == "escalate_to_human" and i.ok for i in invocations)
 

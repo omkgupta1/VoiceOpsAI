@@ -4,6 +4,10 @@
 # down a script — they can change topic, and the state follows what they
 # actually did rather than what the flow expected.
 #
+# `search_policy` is offered everywhere the agent still acts: a policy question
+# can come at any point, and it never moves the conversation, so none of its
+# results appear under `transitions`.
+#
 # Validated on load: a transition to an undefined state, or on a tool the state
 # does not offer, is a startup error rather than a dead-end mid-call.
 
@@ -15,7 +19,7 @@ states:
 
   identify:
     purpose: Find out what the customer needs and which booking or flight they mean.
-    # Five tools, not nine. This is the state most calls start and end in, so it
+    # Six tools, not ten. This is the state most calls start and end in, so it
     # is where selection accuracy matters most — the live weather and position
     # tools are here because "is my flight delayed by weather" and "has my plane
     # taken off" are opening questions, not follow-ups.
@@ -24,6 +28,7 @@ states:
       - check_airport_weather
       - check_aircraft_position
       - get_booking
+      - search_policy
       - escalate_to_human
     transitions:
       # A successful lookup means we now know the booking, so servicing opens up.
@@ -56,6 +61,7 @@ states:
       - get_reschedule_options
       - check_refund_status
       - check_flight_status
+      - search_policy
       - escalate_to_human
     transitions:
       - tool: get_reschedule_options
@@ -71,6 +77,7 @@ states:
       - get_reschedule_options
       - reschedule_booking
       - get_booking
+      - search_policy
       - escalate_to_human
     transitions:
       - tool: reschedule_booking
@@ -91,12 +98,15 @@ states:
       - check_flight_status
       - check_refund_status
       - check_airport_weather
+      - search_policy
       - escalate_to_human
     transitions:
       - tool: escalate_to_human
         to: escalated
 
   escalated:
+    # Nothing left to choose, so the model is not asked: with no tools it used to
+    # keep answering and invent flights. run_turn says a fixed line instead.
     purpose: A human is taking over. Reassure the customer and stop acting.
     terminal: true
     tools: []

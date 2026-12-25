@@ -80,6 +80,14 @@ mcp_refused_total = Counter(
     ["reason"],  # unauthorized | confirmation_required | invalid_arguments
 )
 
+policy_answers_total = Counter(
+    "voiceops_policy_answers_total",
+    "Policy questions, by how they ended.",
+    # answered | not_covered | rejected (failed the citation checks) | unavailable
+    # forced_search: also counted when the model stated a policy without looking
+    ["outcome"],
+)
+
 realtime_events_total = Counter(
     "voiceops_realtime_events_total",
     "What happened in real-time calls that a hold-to-talk turn never does.",
@@ -205,6 +213,7 @@ __all__ = [
     "job_duration_seconds",
     "jobs_total",
     "mcp_refused_total",
+    "policy_answers_total",
     "queue_depth",
     "realtime_events_total",
     "serve",

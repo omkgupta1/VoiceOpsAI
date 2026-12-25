@@ -119,6 +119,20 @@ and a readable message. If Redis is down the limits **fail open**: the demo
 keeps working without limits instead of refusing everyone. The API also
 refuses to start with `ENV=production` and the dev JWT secret.
 
+## Policy search in production
+
+The server needs the four `AZURE_*` values in `deploy/.env`. Without them it runs
+as before and the agent says it can't check the policies.
+
+```bash
+ENV_FILE=deploy/.env deploy/azure/create-rag.sh   # fills them in; creates nothing twice
+make server-env                                   # copies deploy/.env to the server
+```
+
+The next deploy picks them up. The index is shared with local development, so
+after editing `policies/`, run `make policy-index` from your machine. The search
+admin key it uses is deliberately not sent to the server.
+
 ## Trying the production stack locally
 
 Runs next to the dev stack, on other ports, with throwaway secrets:

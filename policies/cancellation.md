@@ -21,4 +21,4 @@ We do not charge a cancellation fee. What you get back depends only on your fare
 
 ## CAN-5 Missing your flight
 
-If you do not board and did not cancel at least 2 hours before departure, your booking is treated as a no-show and the fare is not refunded, whichever fare type you bought.
+If you do not board and did not cancel at least 2 hours before departure, your booking is treated as a no-show and the fare is not refunded. This applies to every fare, including refundable ones.

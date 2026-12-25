@@ -539,6 +539,15 @@ export interface ToolCall {
   duration_ms: number;
   error_code: string | null;
   error_message: string | null;
+  /** The policy sections an answer rests on (search_policy only). */
+  citations?: Citation[];
+}
+
+export interface Citation {
+  section: string;
+  title: string;
+  policy: string;
+  quote: string;
 }
 
 export interface Job {

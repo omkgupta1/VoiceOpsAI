@@ -215,6 +215,13 @@ services:
       FLIGHT_API_BASE_URL: http://flight-mock:8002
       MCP_AUTH_TOKEN: ${MCP_AUTH_TOKEN:?set MCP_AUTH_TOKEN}
       TOOLS_CONFIRMATION_SECRET: ${TOOLS_CONFIRMATION_SECRET:?set TOOLS_CONFIRMATION_SECRET}
+      # Policy search. Unset, the agent says it can't check the policies.
+      AZURE_OPENAI_ENDPOINT: ${AZURE_OPENAI_ENDPOINT:-}
+      AZURE_OPENAI_API_KEY: ${AZURE_OPENAI_API_KEY:-}
+      AZURE_OPENAI_CHAT_DEPLOYMENT: ${AZURE_OPENAI_CHAT_DEPLOYMENT:-gpt-4.1-mini}
+      AZURE_OPENAI_EMBEDDING_DEPLOYMENT: ${AZURE_OPENAI_EMBEDDING_DEPLOYMENT:-text-embedding-3-small}
+      AZURE_SEARCH_ENDPOINT: ${AZURE_SEARCH_ENDPOINT:-}
+      AZURE_SEARCH_QUERY_KEY: ${AZURE_SEARCH_QUERY_KEY:-}
       # DNS-rebinding protection: only the one Host header its one client sends.
       MCP_ALLOWED_HOSTS: 127.0.0.1:${MCP_HOST_PORT:-8003}
     ports:
