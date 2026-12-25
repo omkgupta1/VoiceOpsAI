@@ -20,6 +20,7 @@ from app import errors
 from app.config import settings
 from app.db import execute, fetch_all, fetch_one
 from app.localtime import spoken
+from app.refund_rules import RefundDecision, is_domestic, refund_on_cancel
 
 router = APIRouter(prefix="/v1/bookings", tags=["bookings"])
 
@@ -31,7 +32,8 @@ BOOKING_SELECT = """
            f.scheduled_departure, f.scheduled_arrival, f.status AS flight_status,
            f.delay_minutes, f.gate, f.terminal,
            o.city AS origin_city, d.city AS destination_city,
-           o.timezone AS origin_tz, d.timezone AS destination_tz
+           o.timezone AS origin_tz, d.timezone AS destination_tz,
+           o.country AS origin_country, d.country AS destination_country
     FROM bookings b
     JOIN customers c ON c.id = b.customer_id
     JOIN flights   f ON f.id = b.flight_id
@@ -48,8 +50,42 @@ BOOKING_SELECT = """
 CustomerScope = Header(None, alias="X-VoiceOps-Customer")
 
 
+# Closer to departure than this, a flight is not offered as an alternative.
+RESCHEDULE_MIN_HOURS = 3
+
+
 class RescheduleRequest(BaseModel):
     flight_id: str
+
+
+def _cancellation_cutoff(now: datetime) -> datetime:
+    """Bookings departing before this can no longer be cancelled."""
+    return now + timedelta(hours=settings.cancellation_cutoff_hours)
+
+
+def _refund_decision(row: dict, now: datetime) -> RefundDecision:
+    return refund_on_cancel(
+        is_refundable=row["is_refundable"],
+        booked_at=row["booked_at"],
+        departure=row["scheduled_departure"],
+        domestic=is_domestic(row["origin_country"], row["destination_country"]),
+        now=now,
+    )
+
+
+def _refund_if_cancelled(row: dict, now: datetime) -> dict | None:
+    """What cancelling right now would refund. None when it can't be cancelled."""
+    if (row["status"] not in ("CONFIRMED", "RESCHEDULED")
+            or row["scheduled_departure"] < _cancellation_cutoff(now)):
+        return None
+    decision = _refund_decision(row, now)
+    return {
+        "amount": float(row["fare_amount"]) if decision.full_refund else 0.0,
+        "reason": decision.reason,
+        "free_cancellation_until": (
+            spoken(decision.free_until, row["origin_tz"]) if decision.free_until else None
+        ),
+    }
 
 
 def _shape(row: dict) -> dict:
@@ -61,6 +97,7 @@ def _shape(row: dict) -> dict:
         "fare_amount": float(row["fare_amount"]),
         "currency": row["currency"],
         "is_refundable": row["is_refundable"],
+        "refund_if_cancelled": _refund_if_cancelled(row, datetime.now(UTC)),
         "booked_at": row["booked_at"],
         "cancelled_at": row["cancelled_at"],
         "passenger": {
@@ -121,20 +158,20 @@ async def cancel_booking(pnr: str, customer: str | None = CustomerScope) -> dict
 
     # Cancelling minutes before departure is not something a voice agent should
     # be able to do unsupervised, so the backend refuses it outright.
-    cutoff = datetime.now(UTC) + timedelta(hours=settings.cancellation_cutoff_hours)
-    if row["scheduled_departure"] < cutoff:
+    now = datetime.now(UTC)
+    if row["scheduled_departure"] < _cancellation_cutoff(now):
         raise errors.not_cancellable(
             f"Cancellation closes {settings.cancellation_cutoff_hours} hours before departure"
         )
 
-    now = datetime.now(UTC)
+    decision = _refund_decision(row, now)
     await execute(
         "UPDATE bookings SET status='CANCELLED', cancelled_at=%s WHERE id=%s",
         (now, row["id"]),
     )
 
     refund = None
-    if row["is_refundable"]:
+    if decision.full_refund:
         reference = "RF" + "".join(random.choices(string.digits, k=6))
         created = await execute(
             """
@@ -181,12 +218,13 @@ async def reschedule_options(pnr: str, customer: str | None = CustomerScope) -> 
         FROM flights
         WHERE origin = %s AND destination = %s AND airline = %s
           AND id <> %s
-          AND scheduled_departure > now() + interval '3 hours'
+          AND scheduled_departure > now() + make_interval(hours => %s)
           AND status NOT IN ('CANCELLED', 'DIVERTED')
         ORDER BY scheduled_departure
         LIMIT 5
         """,
-        (row["origin"], row["destination"], row["airline"], row["flight_id"]),
+        (row["origin"], row["destination"], row["airline"], row["flight_id"],
+         RESCHEDULE_MIN_HOURS),
     )
     if not options:
         raise errors.no_alternatives(pnr)

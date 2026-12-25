@@ -89,6 +89,9 @@ jobs:
         # gitignored, so it has to be synced first.
         run: make vendor && cd services/mcp-tools && uv run pytest
 
+      - name: Flight service unit tests (includes policies vs code)
+        run: make vendor && cd services/flight-mock && uv run pytest
+
       - name: RBAC matrix
         working-directory: services/api
         run: npm ci && npx vitest run src/auth

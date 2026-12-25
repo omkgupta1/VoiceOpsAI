@@ -37,6 +37,7 @@ async def lookup(customer_id: str, pnr: str) -> dict[str, Any] | None:
             await conn.execute(
                 """
                 SELECT b.pnr, b.status, b.cabin, b.seat, b.is_refundable,
+                       b.booked_at > now() - interval '48 hours' AS just_booked,
                        f.flight_number, coalesce(al.name, f.airline) AS airline,
                        f.origin, f.destination,
                        coalesce(o.city, f.origin) AS origin_city,
@@ -89,6 +90,11 @@ def brief(trip: dict[str, Any]) -> str:
         f"{trip['cabin'].lower()} seat {trip['seat'] or 'unassigned'}",
         "refundable fare" if trip["is_refundable"] else "non-refundable fare",
     ]
+    if trip.get("just_booked") and not trip["is_refundable"]:
+        # The 48-hour rule may still refund it in full. The flight service
+        # decides that, so point at its answer rather than repeat the rule here.
+        facts.append("booked in the last 48 hours, so get_booking's refund_if_cancelled "
+                     "says whether cancelling is free")
     if trip.get("refund_status") and trip["refund_status"] != "NOT_REQUESTED":
         facts.append(f"refund {trip['refund_status']}")
     pnr = trip["pnr"]

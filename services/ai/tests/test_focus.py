@@ -63,6 +63,14 @@ def db(monkeypatch) -> dict:
     return state
 
 
+def test_the_brief_flags_a_fare_that_may_still_be_free_to_cancel() -> None:
+    fare = {**TRIP, "is_refundable": False}
+    assert "refund_if_cancelled" in focus.brief({**fare, "just_booked": True})
+    assert "refund_if_cancelled" not in focus.brief({**fare, "just_booked": False})
+    # A refundable fare is refunded either way, so there is nothing to check.
+    assert "refund_if_cancelled" not in focus.brief({**TRIP, "just_booked": True})
+
+
 def test_the_opener_names_the_flight_and_asks() -> None:
     line = focus.opener(TRIP, first_name="Imran")
     assert line.startswith("Hi Imran!")
